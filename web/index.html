@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Optisches Radar</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#30363d; --fg:#e6edf3; --dim:#8b949e; --acc:#3fb950; --warn:#d29922; --obj:#ffd33d; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { display:flex; align-items:center; gap:16px; padding:10px 16px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:18px; margin:0; }
+  #status { color:var(--dim); font-size:13px; }
+  #status .err { color:#f85149; }
+  main { display:grid; grid-template-columns: minmax(0,1.6fr) minmax(320px,1fr); gap:12px; padding:12px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px; }
+  .panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--dim); margin:0 0 8px; }
+  #cam { width:100%; display:block; border-radius:4px; background:#000; aspect-ratio:16/9; object-fit:contain; }
+  #radar { width:100%; aspect-ratio:1/1; display:block; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:500; }
+  td.num { text-align:right; }
+  .hint { color:var(--warn); font-size:12px; }
+  .ptz { display:grid; grid-template-columns:repeat(3,44px); gap:6px; justify-content:start; }
+  button { background:#21262d; color:var(--fg); border:1px solid var(--line); border-radius:6px; height:40px; font-size:16px; cursor:pointer; user-select:none; touch-action:none; }
+  button:active, button.on { background:#2f81f7; }
+  .row { display:flex; gap:16px; flex-wrap:wrap; align-items:flex-start; }
+  label { display:flex; flex-direction:column; gap:2px; font-size:12px; color:var(--dim); }
+  input[type=number] { width:90px; background:#0d1117; color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:4px; }
+  .settings { display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; }
+  #speed { width:120px; }
+  @media (max-width: 900px) { main { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Optisches Radar</h1>
+  <span id="status">verbinde …</span>
+</header>
+<main>
+  <section class="panel">
+    <h2>Kontrollbild</h2>
+    <img id="cam" src="/stream.mjpg" alt="Kamerabild">
+  </section>
+
+  <section class="panel">
+    <h2>Radar</h2>
+    <canvas id="radar" width="600" height="600"></canvas>
+  </section>
+
+  <section class="panel">
+    <h2>Erkannte Objekte</h2>
+    <table>
+      <thead><tr><th>#</th><th>Objekt</th><th class="num">Sicherheit</th><th class="num">Abstand</th><th class="num">Peilung</th><th class="num">Abweichung</th><th></th></tr></thead>
+      <tbody id="objs"><tr><td colspan="7" style="color:var(--dim)">keine</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="panel">
+    <h2>Steuerung &amp; Einstellungen</h2>
+    <div class="row">
+      <div>
+        <div class="ptz">
+          <span></span><button data-tilt="1" title="hoch">▲</button><span></span>
+          <button data-pan="-1" title="links">◀</button><button id="stop" title="Stopp">■</button><button data-pan="1" title="rechts">▶</button>
+          <button data-zoom="-1" title="Zoom raus">−</button><button data-tilt="-1" title="runter">▼</button><button data-zoom="1" title="Zoom rein">+</button>
+        </div>
+        <label style="margin-top:8px">Tempo <input id="speed" type="range" min="0.1" max="1" step="0.1" value="0.3"></label>
+      </div>
+      <div class="settings">
+        <label>Blickrichtung (°)<input id="heading_deg" type="number" step="1"></label>
+        <label>Sehfeld horiz. (°)<input id="hfov_deg" type="number" step="1" min="5" max="180"></label>
+        <label>Schwenk °/s bei Tempo 1<input id="deg_per_s" type="number" step="1"></label>
+        <label>Radar-Reichweite (m)<input id="max_range_m" type="number" step="5" min="5"></label>
+        <label><span>Richtung umkehren</span><input id="invert_pan" type="checkbox"></label>
+        <button id="save" style="height:30px;font-size:13px;padding:0 12px">Übernehmen</button>
+      </div>
+    </div>
+    <p class="hint">Die Kamera meldet ihre Position nicht. Die Blickrichtung wird aus Tempo × Zeit mitgerechnet und
+      stimmt nur, wenn ausschließlich hier geschwenkt wird. Bei Abweichung Blickrichtung korrigieren.
+      Abstände sind Schätzungen über typische Objektgrößen.</p>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const canvas = $("radar"), ctx = canvas.getContext("2d");
+let state = null, editing = false;
+const SETTINGS = ["heading_deg", "hfov_deg", "deg_per_s", "max_range_m"];
+
+async function api(path, body) {
+  const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+  return r.json();
+}
+
+function drawRadar() {
+  const W = canvas.width, c = W / 2, R = W / 2 - 30;
+  ctx.clearRect(0, 0, W, W);
+  if (!state) return;
+  const s = state.settings, maxR = s.max_range_m;
+  const toXY = (bearing, dist) => {
+    const a = (bearing - 90) * Math.PI / 180, r = Math.min(dist / maxR, 1) * R;
+    return [c + r * Math.cos(a), c + r * Math.sin(a)];
+  };
+  // Ringe
+  ctx.strokeStyle = "#30363d"; ctx.fillStyle = "#8b949e"; ctx.font = "13px system-ui"; ctx.lineWidth = 1;
+  const step = maxR <= 20 ? 5 : maxR <= 60 ? 10 : 25;
+  for (let d = step; d <= maxR + 0.01; d += step) {
+    ctx.beginPath(); ctx.arc(c, c, d / maxR * R, 0, 2 * Math.PI); ctx.stroke();
+    ctx.fillText(d + " m", c + 4, c - d / maxR * R + 14);
+  }
+  // Achsen + Himmelsrichtungen
+  for (const [deg, lab] of [[0, "0°"], [90, "90°"], [180, "180°"], [270, "270°"]]) {
+    const [x, y] = toXY(deg, maxR);
+    ctx.beginPath(); ctx.moveTo(c, c); ctx.lineTo(x, y); ctx.stroke();
+    const [lx, ly] = toXY(deg, maxR * 1.08);
+    ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(lab, lx, ly);
+  }
+  ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+  // Kegel
+  const a0 = (s.heading_deg - s.hfov_deg / 2 - 90) * Math.PI / 180, a1 = (s.heading_deg + s.hfov_deg / 2 - 90) * Math.PI / 180;
+  const g = ctx.createRadialGradient(c, c, 0, c, c, R);
+  g.addColorStop(0, "rgba(63,185,80,0.45)"); g.addColorStop(1, "rgba(63,185,80,0.08)");
+  ctx.fillStyle = g; ctx.beginPath(); ctx.moveTo(c, c); ctx.arc(c, c, R, a0, a1); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = s.moving ? "#d29922" : "#3fb950"; ctx.lineWidth = 2; ctx.stroke();
+  // Mittellinie
+  const [hx, hy] = toXY(s.heading_deg, maxR);
+  ctx.setLineDash([6, 6]); ctx.beginPath(); ctx.moveTo(c, c); ctx.lineTo(hx, hy); ctx.stroke(); ctx.setLineDash([]);
+  // Kamera
+  ctx.fillStyle = "#e6edf3"; ctx.beginPath(); ctx.arc(c, c, 5, 0, 2 * Math.PI); ctx.fill();
+  // Objekte
+  for (const o of state.objects) {
+    if (o.distance_m == null) continue;
+    const [x, y] = toXY(o.bearing_deg, o.distance_m);
+    const out = o.distance_m > maxR;
+    ctx.fillStyle = out ? "#8b949e" : "#ffd33d";
+    ctx.beginPath(); ctx.arc(x, y, 7, 0, 2 * Math.PI); ctx.fill();
+    ctx.fillStyle = "#0d1117"; ctx.font = "bold 11px system-ui"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(o.id, x, y);
+    ctx.fillStyle = "#e6edf3"; ctx.font = "12px system-ui"; ctx.textAlign = "left";
+    ctx.fillText(o.name, x + 10, y);
+  }
+  ctx.textBaseline = "alphabetic";
+}
+
+function fmt(v, d = 1, unit = "") { return v == null ? "–" : v.toFixed(d) + unit; }
+
+function render() {
+  const s = state.settings;
+  const st = [];
+  if (state.error) st.push(`<span class="err">${state.error}</span>`);
+  st.push(`Kamera ${fmt(state.stats.cam_fps, 1)} fps`);
+  st.push(state.detector ? `Erkennung ${fmt(state.stats.det_fps, 1)} fps` + (state.infer_ms ? ` (${state.infer_ms.toFixed(0)} ms)` : "") : "Erkennung aus");
+  st.push(`Blick ${s.heading_deg.toFixed(0)}°, Sehfeld ${s.hfov_deg.toFixed(0)}°`);
+  if (!state.ptz) st.push("PTZ nicht verfügbar");
+  $("status").innerHTML = st.join(" · ");
+  if (!editing) {
+    for (const k of SETTINGS) $(k).value = Math.round(s[k] * 10) / 10;
+    $("invert_pan").checked = s.invert_pan;
+  }
+  const tb = $("objs");
+  if (!state.objects.length) tb.innerHTML = '<tr><td colspan="7" style="color:var(--dim)">keine</td></tr>';
+  else tb.innerHTML = state.objects.map(o => `<tr><td>${o.id}</td><td>${o.name}</td>
+      <td class="num">${(o.score * 100).toFixed(0)} %</td><td class="num">${fmt(o.distance_m, 1, " m")}</td>
+      <td class="num">${o.bearing_deg.toFixed(0)}°</td><td class="num">${o.offset_deg >= 0 ? "+" : ""}${o.offset_deg.toFixed(1)}°</td>
+      <td class="hint">${o.truncated ? "angeschnitten – Abstand unsicher" : ""}</td></tr>`).join("");
+  drawRadar();
+}
+
+async function poll() {
+  try { state = await api("/api/state"); render(); }
+  catch (e) { $("status").innerHTML = '<span class="err">keine Verbindung</span>'; }
+  setTimeout(poll, 300);
+}
+
+// PTZ: gedrückt halten = bewegen, loslassen = Stopp
+let moving = false;
+async function move(btn) {
+  const v = +$("speed").value;
+  const body = { pan: (+btn.dataset.pan || 0) * v, tilt: (+btn.dataset.tilt || 0) * v, zoom: (+btn.dataset.zoom || 0) * v };
+  moving = true; btn.classList.add("on");
+  const r = await api("/api/ptz", body);
+  if (!r.ok) alert("PTZ: " + r.error);
+}
+async function stop() {
+  if (!moving) return;
+  moving = false; document.querySelectorAll(".ptz button.on").forEach(b => b.classList.remove("on"));
+  await api("/api/ptz", { action: "stop" });
+}
+document.querySelectorAll(".ptz button[data-pan],.ptz button[data-tilt],.ptz button[data-zoom]").forEach(b => {
+  b.addEventListener("pointerdown", e => { e.preventDefault(); b.setPointerCapture(e.pointerId); move(b); });
+  b.addEventListener("pointerup", stop);
+  b.addEventListener("pointercancel", stop);
+});
+$("stop").addEventListener("click", () => { moving = true; stop(); });
+window.addEventListener("blur", stop);
+
+for (const k of [...SETTINGS, "invert_pan"]) {
+  $(k).addEventListener("focus", () => editing = true);
+  $(k).addEventListener("blur", () => setTimeout(() => editing = document.activeElement && [...SETTINGS, "invert_pan"].includes(document.activeElement.id), 0));
+}
+$("save").addEventListener("click", async () => {
+  const body = {}; for (const k of SETTINGS) body[k] = +$(k).value;
+  body.invert_pan = $("invert_pan").checked;
+  editing = false; await api("/api/settings", body);
+});
+
+poll();
+</script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+output/
+*.engine
+*.onnx
+config.local.yaml
+third_party/
+models/
+*.swp
+*.swo
