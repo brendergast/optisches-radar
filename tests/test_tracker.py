@@ -79,3 +79,18 @@ def test_dropped_after_5_minutes():
     tr.update([], cam(180), now=10.0)          # aus dem Blick, kein Scan läuft weiter
     assert len(tr.snapshot(now=299.0)) == 1
     assert tr.snapshot(now=301.0) == []
+
+
+def test_neighbours_seen_together_stay_separate():
+    """7 Bücher im Regal, 2,5° auseinander: auch nach dem Wegdrehen 7 Objekte."""
+    tr = Tracker()
+    books = [60.0 + 2.5 * i for i in range(7)]
+    for k in range(10):  # Kamera schaut aufs Regal
+        tr.update([obj(b, dist=2.0, cls="book") for b in books], cam(67.5), now=k * 0.1)
+    assert len(tr.snapshot(now=1.0)) == 7
+    tr.update([], cam(200.0), now=2.0)  # weggedreht
+    tr.update([], cam(250.0), now=3.0)
+    assert len(tr.snapshot(now=3.0)) == 7
+    # nächste Runde: wiedergefunden, weiterhin 7
+    t = sweep(tr, lambda h: [obj(b, dist=2.0, cls="book") for b in books if visible(h, b)], 4.0)
+    assert len(tr.snapshot(now=t)) == 7

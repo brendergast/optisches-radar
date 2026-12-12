@@ -31,6 +31,7 @@ class Track:
         self.hits, self.missed = 1, 0
         self.in_view, self.seen_pass, self.pass_start = True, True, now
         self.current = True
+        self.together = set()  # ids von Objekten, die gleichzeitig im selben Bild erkannt wurden
 
     def update(self, o, now, alpha=0.5):
         self.bearing = (self.bearing + alpha * angdiff(o["bearing_deg"], self.bearing)) % 360
@@ -112,6 +113,12 @@ class Tracker:
                 t = Track(o, now)
                 self.tracks.append(t)
                 o["tid"] = t.id
+        # Gleichzeitig erkannt = sicher verschiedene Objekte (z. B. Bücher nebeneinander im Regal)
+        cur = [t for t in self.tracks if t.current]
+        if len(cur) > 1:
+            ids = {t.id for t in cur}
+            for t in cur:
+                t.together |= ids - {t.id}
         # Durchgänge: Sehfeld betreten/verlassen
         half = cam["hfov_deg"] / 2 * self.view_frac
         for t in self.tracks:
@@ -128,11 +135,15 @@ class Tracker:
         self._merge()
 
     def _merge(self):
-        """Dubletten (gleiche Klasse, gleicher Ort) zusammenführen; das ältere Objekt bleibt."""
+        """Dubletten (gleiche Klasse, gleicher Ort) zusammenführen; das ältere Objekt bleibt.
+
+        Nie zusammengeführt werden Objekte, die irgendwann gleichzeitig im selben Bild erkannt
+        wurden: das sind nachweislich verschiedene (früher verschmolzen so nebeneinander stehende
+        Bücher beim Wegdrehen zu einem)."""
         keep = []
         for t in sorted(self.tracks, key=lambda t: t.first_seen):
             for k in keep:
-                if k.cls != t.cls or (k.current and t.current):
+                if k.cls != t.cls or (k.current and t.current) or t.id in k.together:
                     continue
                 if abs(angdiff(k.bearing, t.bearing)) > self.gate_deg:
                     continue
@@ -147,6 +158,12 @@ class Tracker:
                 k.current = k.current or t.current
                 k.seen_pass = k.seen_pass or t.seen_pass
                 k.in_view = k.in_view or t.in_view
+                k.together |= t.together - {k.id}
+                for o in self.tracks:  # Verweise auf das aufgelöste Objekt umschreiben
+                    if t.id in o.together:
+                        o.together.discard(t.id)
+                        if o is not k:
+                            o.together.add(k.id)
                 break
             else:
                 keep.append(t)
