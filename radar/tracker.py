@@ -165,5 +165,5 @@ class Tracker:
         order = {"aktiv": 0, "verloren": 1, "inaktiv": 2}
         self._expire(now)  # auch ohne laufende Erkennung
         out = [t.as_dict(now, self.lost_inactive, self.lost_drop, self.max_age_s) for t in self.tracks]
-        out.sort(key=lambda d: (order[d["status"]], d["distance_m"] if d["distance_m"] is not None else 1e9))
+        out.sort(key=lambda d: (order[d["status"]], d["tid"]))  # stabile Reihenfolge in der Tabelle
         return out

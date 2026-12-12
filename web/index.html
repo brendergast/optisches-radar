@@ -21,6 +21,15 @@
   th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); }
   th { color:var(--dim); font-weight:500; }
   td.num { text-align:right; }
+  /* feste, prozentuale Spaltenbreiten: nichts verschiebt sich, wenn sich Inhalte ändern */
+  table.tracks { table-layout:fixed; width:100%; }
+  table.tracks td, table.tracks th { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  table.tracks td:last-child { white-space:normal; }
+  table.tracks td.num { font-variant-numeric:tabular-nums; }
+  table.tracks td { height:64px; }  /* gleiche Zeilenhöhe mit und ohne Vorschaubild */
+  td.thumbcell { padding:2px 8px; }
+  img.thumb { display:block; height:60px; max-width:100%; border-radius:4px; object-fit:contain; background:#000; }
+  tr.inaktiv img.thumb, tr.verloren img.thumb { opacity:.55; }
   .hint { color:var(--warn); font-size:12px; }
   .ptz { display:grid; grid-template-columns:repeat(3,44px); gap:6px; justify-content:start; }
   button { background:#21262d; color:var(--fg); border:1px solid var(--line); border-radius:6px; height:40px; font-size:16px; cursor:pointer; user-select:none; touch-action:none; }
@@ -68,8 +77,10 @@
 
   <section class="panel">
     <h2>Objekte <button id="tracks_clear" style="height:24px;font-size:12px;padding:0 8px;float:right">Liste leeren</button></h2>
-    <table>
-      <thead><tr><th>#</th><th>Objekt</th><th>Status</th><th class="num">Abstand</th><th class="num">Peilung</th><th class="num">Sichtungen</th><th>Letzter Kontakt</th></tr></thead>
+    <table class="tracks">
+      <colgroup><col style="width:5%"><col style="width:13%"><col style="width:13%"><col style="width:11%">
+        <col style="width:10%"><col style="width:10%"><col style="width:38%"></colgroup>
+      <thead><tr><th>#</th><th>Bild</th><th>Objekt</th><th>Status</th><th class="num">Abstand</th><th class="num">Peilung</th><th>Letzter Kontakt</th></tr></thead>
       <tbody id="objs"><tr><td colspan="7" style="color:var(--dim)">keine</td></tr></tbody>
     </table>
     <p class="hint" style="margin-top:6px">Nicht gesehen beim Überstreichen = verpasster Scan. Ab 3 verpassten Scans inaktiv, nach 5 verpassten Scans oder 5 min ohne Wiederfinden verworfen.</p>
@@ -212,17 +223,22 @@ function render() {
     $("invert_pan").checked = s.invert_pan;
   }
   const tb = $("objs"), tracks = state.tracks || [];
-  if (!tracks.length) tb.innerHTML = '<tr><td colspan="7" style="color:var(--dim)">keine</td></tr>';
-  else tb.innerHTML = tracks.map(o => {
+  let rows;
+  if (!tracks.length) rows = '<tr><td colspan="7" style="color:var(--dim)">keine</td></tr>';
+  else rows = tracks.map(o => {
     const left = o.drop_after - o.missed;
     const contact = o.current ? "jetzt im Bild" :
       `vor ${ago(o.last_seen_s)}` + (o.missed ? ` · ${o.missed} Scan${o.missed > 1 ? "s" : ""} verpasst, verworfen in ${left}` : "") +
       (o.drop_in_s != null && o.last_seen_s > 30 ? ` · spätestens in ${ago(o.drop_in_s)}` : "");
-    return `<tr class="${o.status}"><td>${o.tid}</td><td>${o.name}</td>
+    // Vorschaubild: URL wechselt nur, wenn der Server ein neues ausgeschnitten hat (kein Flackern)
+    const img = o.thumb_v ? `<img class="thumb" src="/api/thumb/${o.tid}.jpg?v=${o.thumb_v}" alt="">` : "";
+    return `<tr class="${o.status}"><td>${o.tid}</td><td class="thumbcell">${img}</td><td>${o.name}</td>
       <td><span class="badge b-${o.status}">${o.status}</span></td>
       <td class="num">${fmt(o.distance_m, 1, " m")}</td><td class="num">${o.bearing_deg.toFixed(0)}°</td>
-      <td class="num">${o.hits}</td><td>${contact}</td></tr>`;
+      <td>${contact}</td></tr>`;
   }).join("");
+  // nur neu aufbauen, wenn sich etwas geändert hat (sonst laden die Vorschaubilder ständig neu)
+  if (rows !== tb._rows) { tb.innerHTML = rows; tb._rows = rows; }
   // Scan + Referenz
   const sc = state.scan;
   if (sc) {
@@ -256,12 +272,16 @@ function drawBoxes() {
   for (const o of state.objects) {
     if (!o.box) continue;
     const [x1, y1, x2, y2] = o.box, x = x1 * sx, y = y1 * sy;
-    // Randobjekte (angeschnitten oder im Scan am Bildrand) werden nicht verfolgt: grau gestrichelt
-    const col = o.ignored ? "#8b949e" : "#ffd33d";
-    if (o.ignored) c.setLineDash([8, 6]);
+    // Randobjekte (angeschnitten oder im Scan am Bildrand) werden nicht verfolgt: grau gestrichelt.
+    // Noch unbestätigt (erst 1–2 Bilder gesehen): dünn grau. Kurz verdeckt (nur vorhergesagt): gestrichelt.
+    const dim = o.ignored || o.tentative;
+    const col = dim ? "#8b949e" : "#ffd33d";
+    if (o.ignored || o.coast) c.setLineDash([8, 6]);
+    c.lineWidth = o.tentative ? 1 : 2;
     c.strokeStyle = col; c.strokeRect(x, y, (x2 - x1) * sx, (y2 - y1) * sy); c.setLineDash([]);
+    if (o.tentative) continue;
     const label = o.ignored ? `${o.name} · Rand` :
-      `${o.id} ${o.name} ${o.distance_m != null && !o.truncated ? o.distance_m.toFixed(1) + " m" : ""}`;
+      `${o.id ?? ""} ${o.name} ${o.distance_m != null && !o.truncated ? o.distance_m.toFixed(1) + " m" : ""}`;
     const tw = c.measureText(label).width + 8, ty = Math.max(18, y);
     c.fillStyle = "rgba(0,0,0,.65)"; c.fillRect(x, ty - 18, tw, 18);
     c.fillStyle = col; c.fillText(label, x + 4, ty - 2);

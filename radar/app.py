@@ -6,12 +6,14 @@ import argparse
 import threading
 import time
 
+import cv2
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 from .config import ROOT, load_config
 from .geometry import CLASS_INFO, TYPICAL_HEIGHT_M, locate
 from .gstcam import GstCamera
 from .heading import HeadingState
+from .imtrack import ImageTracker
 from .onvif import Onvif, creds_from_rtsp
 from .reolink import Reolink
 from .scanner import Scanner
@@ -36,6 +38,8 @@ class Radar:
             from .detector import Detector
             self.detector = Detector(engine)
         self.tracker = Tracker()
+        self.imtracker = ImageTracker()
+        self.thumbs = {}  # tid -> (jpeg, version, oben/unten angeschnitten, Schärfe)
         self.vo = None if test else VisualHeading(self.cam, self.heading)
         self.scanner = Scanner(self)
         self.onvif = self.ptz_url = self.reolink = None
@@ -64,21 +68,62 @@ class Radar:
             dets = self.detector.detect(frame, classes=st["classes"])
             ms = (time.time() - ts) * 1000
             h, w = frame.shape[:2]
-            objs = [locate(d, w, h, st) for d in dets]
+            raw = [locate(d, w, h, st) for d in dets]
+            # Bildtracker: glättet die Erkennungen von Bild zu Bild, filtert Einzelbild-Fehlerkennungen
+            objs = self.imtracker.update(raw, ts, w, h, st)
             objs.sort(key=lambda o: o["distance_m"] if o["distance_m"] is not None else 1e9)
-            usable = [self._for_tracking(o, w) for o in objs]
+            # Objektverfolgung (Radar) nur mit bestätigten, in diesem Bild gesehenen Objekten
+            usable = [None if (o["tentative"] or o["coast"]) else self._for_tracking(o, w) for o in objs]
             with self.lock:
                 self.tracker.update([u for u in usable if u is not None], st, classes=st["classes"])
+            for u in usable:
+                if u is not None and u.get("tid"):
+                    self._thumb(frame, u, w, h)
             for o, u in zip(objs, usable):
                 o["tid"] = u.get("tid") if u is not None else None
                 o["id"] = o["tid"]
-                o["ignored"] = u is None
+                o["ignored"] = u is None and not (o["tentative"] or o["coast"])
             with self.lock:
-                self.result = {"objects": objs, "t": time.time(), "infer_ms": ms, "img": [w, h], "seq": seq}
+                self.result = {"objects": objs, "t": time.time(), "infer_ms": ms, "img": [w, h], "seq": seq,
+                               "raw": [{k: r[k] for k in ("cls", "score", "box", "bearing_deg", "edge", "truncated")}
+                                       for r in raw], "t_frame": ts, "cam": {k: st[k] for k in
+                                       ("heading_deg", "focal_rel", "distortion_k")}}
             n += 1
             if time.time() - t0 >= 2:
                 self.det_fps = n / (time.time() - t0)
                 n, t0 = 0, time.time()
+
+    THUMB_H = 120        # Höhe der Vorschaubilder in Pixeln
+    THUMB_EVERY_S = 1.0     # Vorschaubild höchstens so oft erneuern
+    THUMB_MAX_AGE_S = 15.0  # spätestens dann auch ein unschärferes nehmen (aktueller Anblick)
+
+    def _thumb(self, frame, o, w, h):
+        """Vorschaubild eines verfolgten Objekts aus dem Vollbild ausschneiden.
+
+        Ein neues ersetzt das alte nur, wenn es ähnlich scharf ist (beim Scan verwischt das Bild)
+        und nicht schlechter angeschnitten; spätestens nach THUMB_MAX_AGE_S wird erneuert."""
+        tid, cut = o["tid"], bool(o.get("truncated"))
+        old = self.thumbs.get(tid)
+        now = time.time()
+        if old and now - old[1] < self.THUMB_EVERY_S:
+            return
+        x1, y1, x2, y2 = o["box"]
+        px, py = 0.1 * (x2 - x1), 0.1 * (y2 - y1)
+        x1, y1 = int(max(0, x1 - px)), int(max(0, y1 - py))
+        x2, y2 = int(min(w, x2 + px)), int(min(h, y2 + py))
+        if x2 - x1 < 4 or y2 - y1 < 4:
+            return
+        crop = frame[y1:y2, x1:x2, :3]
+        s = self.THUMB_H / (y2 - y1)
+        tw = max(1, min(2 * self.THUMB_H, int((x2 - x1) * s)))
+        small = cv2.resize(crop, (tw, self.THUMB_H), interpolation=cv2.INTER_AREA)
+        sharp = float(cv2.Laplacian(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var())
+        if old and now - old[1] < self.THUMB_MAX_AGE_S:
+            if sharp < 0.7 * old[3] or (cut and not old[2]):
+                return
+        ok, jpg = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            self.thumbs[tid] = (jpg.tobytes(), now, cut, sharp)
 
     EDGE_ZONE = 0.8  # im Scan nur Erkennungen aus den inneren 80 % der Bildbreite verwenden
 
@@ -113,9 +158,16 @@ class Radar:
         with self.lock:
             res = dict(self.result)
             tracks = self.tracker.snapshot()
+            alive = {t["tid"] for t in tracks}
+            for tid in [k for k in list(self.thumbs) if k not in alive]:  # list(): Erkennung schreibt parallel
+                self.thumbs.pop(tid, None)  # verworfene Objekte
+            for t in tracks:
+                th = self.thumbs.get(t["tid"])
+                t["thumb_v"] = int(th[1] * 1000) if th else None
         age = time.time() - self.cam.jpeg_t if self.cam.jpeg_t else None
         objs = [{k: o.get(k) for k in ("id", "name", "cls", "score", "distance_m", "bearing_deg",
-                                       "offset_deg", "x_m", "y_m", "truncated", "edge", "ignored", "box")} for o in res["objects"]]
+                                       "offset_deg", "x_m", "y_m", "truncated", "edge", "ignored", "box",
+                                       "itid", "tentative", "coast", "raw_bearing_deg")} for o in res["objects"]]
         stats = {"cam_fps": self.cam.fps["preview"], "det_fps": self.det_fps}
         objs = [dict(o, tid=r.get("tid")) for o, r in zip(objs, res["objects"])]
         return {"settings": self.heading.current(), "objects": objs, "infer_ms": res["infer_ms"],
@@ -125,7 +177,9 @@ class Radar:
                 "ui_version": int((ROOT / "web" / "index.html").stat().st_mtime),
                 "tracks": tracks, "scan": self.scanner.info(),
                 "vo": self.vo.info() if self.vo else None,
-                "lens": self.lens}
+                "lens": self.lens,
+                "raw": {"seq": res["seq"], "t_frame": res.get("t_frame"), "cam": res.get("cam"),
+                        "dets": res.get("raw", [])}}
 
     # --- PTZ ---
     def ptz_move(self, pan, tilt, zoom):
@@ -256,7 +310,16 @@ def create_app(radar):
     def tracks_clear():
         with radar.lock:
             radar.tracker.clear()
+            radar.imtracker.clear()
         return jsonify(ok=True)
+
+    @app.route("/api/thumb/<int:tid>.jpg")
+    def thumb(tid):
+        th = radar.thumbs.get(tid)
+        if not th:
+            return Response(status=404)
+        # URL enthält die Version (?v=…), daher darf der Browser lange zwischenspeichern
+        return Response(th[0], mimetype="image/jpeg", headers={"Cache-Control": "max-age=3600"})
 
     @app.route("/api/autofocus", methods=["POST"])
     def autofocus():
