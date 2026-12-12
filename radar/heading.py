@@ -1,8 +1,13 @@
-"""Blickrichtung der Kamera per Mitzählen (Tempo x Zeit), da die Kamera keine Position meldet.
+"""Blickrichtung und Zoom der Kamera per Mitzählen (Tempo x Zeit), da die Kamera keine Position meldet.
+
+Zoom: zoom_t = Fahrzeit (s, bei Tempo 1) ab Weitwinkel-Anschlag, 0 .. zoom_s_full.
+Optik: siehe optics(); Brennweite der Bildmitte aus Tele-Sehfeld und gemessener Vergrößerungs-
+kurve (scripts/zoom_calib.py -> zoom_curve), Randkorrektur für die Weitwinkelverzerrung.
 
 Einstellungen werden in output/state.json gespeichert.
 """
 import json
+import math
 import threading
 import time
 
@@ -11,12 +16,69 @@ from .config import ROOT
 STATE_FILE = ROOT / "output" / "state.json"
 DEFAULTS = {
     "heading_deg": 0.0,        # aktuelle Blickrichtung (0 = Referenz, z. B. Nord)
-    "hfov_deg": 90.0,          # horizontales Sehfeld bei aktuellem Zoom
-    "deg_per_s": 60.0,         # Schwenkgeschwindigkeit bei Tempo 1.0 (kalibrieren!)
+    "deg_per_s": 60.0,         # Schwenkgeschwindigkeit bei Tempo 1.0, falls keine Messkurve
+    "pan_speed_curve": [],     # gemessen: [[tempo, grad_pro_s], ...] (scripts/pan_calib.py)
     "max_range_m": 30.0,       # Radius der Radaranzeige
     "invert_pan": False,       # falls rechts/links vertauscht
+    "hfov_wide_deg": 96.0,     # Sehfeld horizontal bei kleinstem Zoom (Datenblatt)
+    "hfov_tele_deg": 27.0,     # Sehfeld horizontal bei größtem Zoom (Datenblatt)
+    "zoom_s_full": 5.0,        # Fahrzeit weit -> tele bei Tempo 1 (kalibrieren!)
+    "zoom_t": 0.0,             # aktuelle Zoomstellung als Fahrzeit ab weit
+    "zoom_curve": [],          # gemessene Vergrößerung [[u, m], ...], leer = linear
 }
 PTZ_TIMEOUT_S = 5.0            # Kamera stoppt selbst nach 5 s (DefaultPTZTimeout)
+
+
+def magnification(s, u):
+    u = max(0.0, min(1.0, u))
+    curve = s.get("zoom_curve") or []
+    if len(curve) >= 2:
+        for (u0, m0), (u1, m1) in zip(curve, curve[1:]):
+            if u <= u1:
+                return m0 + (m1 - m0) * (u - u0) / max(1e-9, u1 - u0)
+        return curve[-1][1]
+    return 1.0 + u * (_m_max(s) - 1.0)
+
+
+def _m_max(s):
+    curve = s.get("zoom_curve") or []
+    if len(curve) >= 2:
+        return curve[-1][1]
+    return math.tan(math.radians(s["hfov_wide_deg"]) / 2) / math.tan(math.radians(s["hfov_tele_deg"]) / 2)
+
+
+def pan_rate(s, v):
+    """Schwenkgeschwindigkeit in °/s für ONVIF-Tempo v (-1..1), Vorzeichen = Richtung."""
+    a = abs(v)
+    curve = s.get("pan_speed_curve") or []
+    if len(curve) >= 2:
+        pts = [(0.0, 0.0)] + [tuple(p) for p in curve]
+        rate = pts[-1][1]
+        for (v0, r0), (v1, r1) in zip(pts, pts[1:]):
+            if a <= v1:
+                rate = r0 + (r1 - r0) * (a - v0) / max(1e-9, v1 - v0)
+                break
+    else:
+        rate = a * s["deg_per_s"]
+    return rate if v >= 0 else -rate
+
+
+def optics(s, zoom_t):
+    """Kameramodell (Lochkamera) für die aktuelle Zoomstellung.
+
+    Verankert am Weitwinkel-Sehfeld (hfov_wide_deg, sicher erreichbar), skaliert mit der
+    gemessenen Vergrößerung (zoom_curve). Hinweis D4K23: per ONVIF nur ~2,9x erreichbar,
+    nicht die 5x aus dem Datenblatt; hfov_tele_deg wird daher nicht verwendet.
+    fr: Brennweite relativ zur halben Bildbreite (f_px = fr * W/2); k: Randkorrektur (0).
+    """
+    u = zoom_t / max(1e-6, s["zoom_s_full"])
+    fr = magnification(s, u) / math.tan(math.radians(s["hfov_wide_deg"]) / 2)
+    k = 0.0
+    return fr, k, 2 * math.degrees(math.atan(1 / fr))
+
+
+def hfov_for(s, zoom_t):
+    return optics(s, zoom_t)[2]
 
 
 class HeadingState:
@@ -25,50 +87,55 @@ class HeadingState:
         self.s = dict(DEFAULTS)
         if STATE_FILE.exists():
             try:
-                self.s.update(json.loads(STATE_FILE.read_text()))
+                data = json.loads(STATE_FILE.read_text())
+                data.pop("hfov_deg", None)  # alt: festes Sehfeld, jetzt aus Zoom berechnet
+                self.s.update(data)
             except ValueError:
                 pass
-        self._move = None  # (startzeit, pan-tempo)
+        self._move = None  # (startzeit, pan-tempo, zoom-tempo)
 
     def _save(self):
         STATE_FILE.parent.mkdir(exist_ok=True)
         STATE_FILE.write_text(json.dumps(self.s, indent=2))
 
-    def _integrate(self, now):
-        if self._move:
-            t0, pan = self._move
-            dt = min(now - t0, PTZ_TIMEOUT_S)
-            sign = -1 if self.s["invert_pan"] else 1
-            self.s["heading_deg"] = (self.s["heading_deg"] + sign * pan * self.s["deg_per_s"] * dt) % 360
-            self._move = None
+    def _apply(self, s, move, now):
+        """Rechnet eine laufende Bewegung bis now in eine Kopie/den Zustand s ein."""
+        t0, pan, zoom = move
+        dt = min(now - t0, PTZ_TIMEOUT_S)
+        sign = -1 if s["invert_pan"] else 1
+        s["heading_deg"] = (s["heading_deg"] + sign * pan_rate(s, pan) * dt) % 360
+        s["zoom_t"] = max(0.0, min(s["zoom_s_full"], s["zoom_t"] + zoom * dt))
 
-    def start_move(self, pan):
+    def start_move(self, pan=0.0, zoom=0.0):
         with self.lock:
             now = time.monotonic()
-            self._integrate(now)
-            if pan:
-                self._move = (now, pan)
+            if self._move:
+                self._apply(self.s, self._move, now)
+            self._move = (now, pan, zoom) if (pan or zoom) else None
 
     def stop_move(self):
         with self.lock:
-            self._integrate(time.monotonic())
+            if self._move:
+                self._apply(self.s, self._move, time.monotonic())
+                self._move = None
             self._save()
 
     def current(self):
-        """Aktuelle Richtung inkl. laufender Bewegung (ohne sie abzuschließen)."""
+        """Aktueller Zustand inkl. laufender Bewegung (ohne sie abzuschließen)."""
         with self.lock:
-            h = self.s["heading_deg"]
+            s = dict(self.s)
             if self._move:
-                t0, pan = self._move
-                dt = min(time.monotonic() - t0, PTZ_TIMEOUT_S)
-                sign = -1 if self.s["invert_pan"] else 1
-                h = (h + sign * pan * self.s["deg_per_s"] * dt) % 360
-            return dict(self.s, heading_deg=h, moving=self._move is not None)
+                self._apply(s, self._move, time.monotonic())
+            s["focal_rel"], s["distortion_k"], s["hfov_deg"] = optics(s, s["zoom_t"])
+            s["zoom_pos"] = s["zoom_t"] / max(1e-6, s["zoom_s_full"])
+            s["moving"] = self._move is not None
+            return s
 
     def update(self, **kw):
         with self.lock:
             for k, v in kw.items():
                 if k in DEFAULTS and v is not None:
-                    self.s[k] = type(DEFAULTS[k])(v)
+                    self.s[k] = v if isinstance(DEFAULTS[k], list) else type(DEFAULTS[k])(v)
             self.s["heading_deg"] %= 360
+            self.s["zoom_t"] = max(0.0, min(self.s["zoom_s_full"], self.s["zoom_t"]))
             self._save()

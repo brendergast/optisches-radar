@@ -23,21 +23,21 @@ CLASSES_DE = {
 }
 
 
-def focal_px(width_px, hfov_deg):
-    return (width_px / 2) / math.tan(math.radians(hfov_deg) / 2)
+def locate(det, img_w, img_h, cam):
+    """Ergänzt eine Erkennung um Abstand (m), Peilung (Grad) und x/y (m).
 
-
-def locate(det, img_w, img_h, hfov_deg, heading_deg):
-    """Ergänzt eine Erkennung um Abstand (m), Peilung (Grad, 0 = Nord/Referenz) und x/y (m)."""
+    cam: Zustand aus HeadingState.current() mit focal_rel, distortion_k, heading_deg.
+    """
     x1, y1, x2, y2 = det["box"]
-    f = focal_px(img_w, hfov_deg)
+    f = cam["focal_rel"] * img_w / 2          # Brennweite der Bildmitte in Pixeln
     h_px = max(1.0, y2 - y1)
-    # Box am oberen/unteren Bildrand abgeschnitten -> Abstand unsicher
-    cut = y1 <= 2 or y2 >= img_h - 2
+    cut = y1 <= 2 or y2 >= img_h - 2          # Box am Rand abgeschnitten -> Abstand unsicher
     h_real = TYPICAL_HEIGHT_M.get(det["cls"])
     dist = f * h_real / h_px if h_real else None
-    off = math.degrees(math.atan(((x1 + x2) / 2 - img_w / 2) / f))
-    bearing = (heading_deg + off) % 360
+    dx = (x1 + x2) / 2 - img_w / 2
+    xn = dx / (img_w / 2)
+    off = math.degrees(math.atan(dx / f)) * (1 + cam["distortion_k"] * xn * xn)
+    bearing = (cam["heading_deg"] + off) % 360
     out = dict(det, offset_deg=off, bearing_deg=bearing, distance_m=dist, truncated=cut,
                name=CLASSES_DE.get(det["cls"], det["cls"]))
     if dist is not None:

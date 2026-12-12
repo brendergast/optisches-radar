@@ -43,7 +43,7 @@ def main():
     h, w = frame.shape[:2]
     print(f"Bild {w}x{h}, {len(res)} Objekte, {ms:.1f} ms pro Erkennung (inkl. Vor-/Nachbearbeitung)")
     for i, d in enumerate(res, 1):
-        o = locate(d, w, h, st["hfov_deg"], st["heading_deg"]) if d["cls"] in TYPICAL_HEIGHT_M else dict(d, distance_m=None, name=d["cls"])
+        o = locate(d, w, h, st) if d["cls"] in TYPICAL_HEIGHT_M else dict(d, distance_m=None, name=d["cls"])
         dist = f'{o["distance_m"]:.1f} m' if o.get("distance_m") else "-"
         print(f"  {i}. {o['name']:<12} {d['score']*100:4.0f} %  Abstand {dist}")
         x1, y1, x2, y2 = map(int, d["box"])

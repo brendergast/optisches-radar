@@ -55,7 +55,7 @@ class Radar:
             ms = (time.time() - ts) * 1000
             st = self.heading.current()
             h, w = frame.shape[:2]
-            objs = [locate(d, w, h, st["hfov_deg"], st["heading_deg"]) for d in dets]
+            objs = [locate(d, w, h, st) for d in dets]
             objs.sort(key=lambda o: o["distance_m"] if o["distance_m"] is not None else 1e9)
             for i, o in enumerate(objs, 1):
                 o["id"] = i
@@ -87,7 +87,22 @@ class Radar:
         if not self.ptz_url:
             raise RuntimeError("PTZ nicht verfügbar")
         self.onvif.continuous_move(self.ptz_url, "000", pan=pan, tilt=tilt, zoom=zoom)
-        self.heading.start_move(pan)
+        self.heading.start_move(pan=pan, zoom=zoom)
+
+    def zoom_reset(self):
+        """Ganz herauszoomen (über den Anschlag hinaus) und Zoomzähler auf 0 setzen."""
+        if not self.ptz_url:
+            raise RuntimeError("PTZ nicht verfügbar")
+        total = self.heading.current()["zoom_s_full"] + 1.5
+        self.heading.start_move()  # laufende Zählung abschließen
+        while total > 0:  # Kamera stoppt nach 5 s von selbst, daher in Etappen
+            step = min(total, 4.5)
+            self.onvif.continuous_move(self.ptz_url, "000", zoom=-1.0)
+            time.sleep(step)
+            total -= step
+        self.onvif.stop(self.ptz_url, "000")
+        self.heading.stop_move()
+        self.heading.update(zoom_t=0.0)
 
     def ptz_stop(self):
         if self.ptz_url:
@@ -127,6 +142,11 @@ def create_app(radar):
                 radar.ptz_move(clamp(d.get("pan")), clamp(d.get("tilt")), clamp(d.get("zoom")))
         except Exception as e:  # noqa: BLE001
             return jsonify(ok=False, error=str(e)), 500
+        return jsonify(ok=True)
+
+    @app.route("/api/zoom_reset", methods=["POST"])
+    def zoom_reset():
+        threading.Thread(target=radar.zoom_reset, daemon=True).start()
         return jsonify(ok=True)
 
     @app.route("/api/settings", methods=["POST"])

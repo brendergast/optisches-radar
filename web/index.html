@@ -70,14 +70,17 @@
           <button data-pan="-1" title="links">◀</button><button id="stop" title="Stopp">■</button><button data-pan="1" title="rechts">▶</button>
           <button data-zoom="-1" title="Zoom raus">−</button><button data-tilt="-1" title="runter">▼</button><button data-zoom="1" title="Zoom rein">+</button>
         </div>
-        <label style="margin-top:8px">Tempo <input id="speed" type="range" min="0.1" max="1" step="0.1" value="0.3"></label>
+        <label style="margin-top:8px">Tempo <input id="speed" type="range" min="0.05" max="1" step="0.05" value="0.1"></label>
       </div>
       <div class="settings">
         <label>Blickrichtung (°)<input id="heading_deg" type="number" step="1"></label>
-        <label>Sehfeld horiz. (°)<input id="hfov_deg" type="number" step="1" min="5" max="180"></label>
+        <label>Sehfeld weit (°)<input id="hfov_wide_deg" type="number" step="1" min="5" max="180"></label>
+        <label>Sehfeld tele (°)<input id="hfov_tele_deg" type="number" step="1" min="1" max="180"></label>
+        <label>Zoomfahrt weit→tele (s)<input id="zoom_s_full" type="number" step="0.1" min="0.5"></label>
         <label>Schwenk °/s bei Tempo 1<input id="deg_per_s" type="number" step="1"></label>
         <label>Radar-Reichweite (m)<input id="max_range_m" type="number" step="5" min="5"></label>
         <label><span>Richtung umkehren</span><input id="invert_pan" type="checkbox"></label>
+        <button id="zoomreset" style="height:30px;font-size:13px;padding:0 12px" title="Fährt ganz heraus und setzt den Zoomzähler auf 0">Zoom zurücksetzen</button>
         <button id="save" style="height:30px;font-size:13px;padding:0 12px">Übernehmen</button>
       </div>
     </div>
@@ -91,7 +94,7 @@
 const $ = (id) => document.getElementById(id);
 const canvas = $("radar"), ctx = canvas.getContext("2d");
 let state = null, editing = false;
-const SETTINGS = ["heading_deg", "hfov_deg", "deg_per_s", "max_range_m"];
+const SETTINGS = ["heading_deg", "deg_per_s", "max_range_m", "hfov_wide_deg", "hfov_tele_deg", "zoom_s_full"];
 
 async function api(path, body) {
   const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
@@ -156,7 +159,7 @@ function render() {
   if (state.error) st.push(`<span class="err">${state.error}</span>`);
   st.push(`Kamera ${fmt(state.stats.cam_fps, 1)} fps`);
   st.push(state.detector ? `Erkennung ${fmt(state.stats.det_fps, 1)} fps` + (state.infer_ms ? ` (${state.infer_ms.toFixed(0)} ms)` : "") : "Erkennung aus");
-  st.push(`Blick ${s.heading_deg.toFixed(0)}°, Sehfeld ${s.hfov_deg.toFixed(0)}°`);
+  st.push(`Blick ${s.heading_deg.toFixed(0)}°, Zoom ${(s.zoom_pos * 100).toFixed(0)} %, Sehfeld ${s.hfov_deg.toFixed(0)}°`);
   if (!state.ptz) st.push("PTZ nicht verfügbar");
   $("status").innerHTML = st.join(" · ");
   if (!editing) {
@@ -223,6 +226,7 @@ for (const k of [...SETTINGS, "invert_pan"]) {
   $(k).addEventListener("focus", () => editing = true);
   $(k).addEventListener("blur", () => setTimeout(() => editing = document.activeElement && [...SETTINGS, "invert_pan"].includes(document.activeElement.id), 0));
 }
+$("zoomreset").addEventListener("click", () => api("/api/zoom_reset", {}));
 $("save").addEventListener("click", async () => {
   const body = {}; for (const k of SETTINGS) body[k] = +$(k).value;
   body.invert_pan = $("invert_pan").checked;
