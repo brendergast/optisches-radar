@@ -94,6 +94,7 @@
           <button data-pan="-1" title="links">◀</button><button id="stop" title="Stopp">■</button><button data-pan="1" title="rechts">▶</button>
           <button data-zoom="-1" title="Zoom raus">−</button><button data-tilt="-1" title="runter">▼</button><button data-zoom="1" title="Zoom rein">+</button>
         </div>
+        <button id="autofocus" style="margin-top:8px;height:28px;font-size:13px;padding:0 10px;width:100%" title="Kamera stellt neu scharf">Autofokus</button>
         <label style="margin-top:8px">Tempo <input id="speed" type="range" min="0.05" max="1" step="0.05" value="0.1"></label>
       </div>
       <div class="settings">
@@ -305,6 +306,15 @@ for (const k of [...SETTINGS, "invert_pan"]) {
   $(k).addEventListener("blur", () => setTimeout(() => editing = document.activeElement && [...SETTINGS, "invert_pan"].includes(document.activeElement.id), 0));
 }
 $("zoomreset").addEventListener("click", () => api("/api/zoom_reset", {}));
+$("autofocus").addEventListener("click", async () => {
+  const b = $("autofocus"); b.disabled = true; b.textContent = "fokussiert …";
+  try {
+    const r = await api("/api/autofocus", {});
+    b.textContent = r.ok ? `Autofokus ✓ (Fokus ${r.focus})` : "Autofokus fehlgeschlagen";
+    if (!r.ok) b.title = r.error;
+  } catch (e) { b.textContent = "Autofokus fehlgeschlagen"; }
+  setTimeout(() => { b.textContent = "Autofokus"; b.disabled = false; }, 2500);
+});
 const scanSpeed = () => +$("scan_speed").value;
 // Ab Tempo 0,2 wird das Bild zu unscharf, um die Ausrichtung sicher an Referenzbildern nachzurichten
 const FAST_SCAN = 0.2;

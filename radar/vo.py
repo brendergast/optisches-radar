@@ -176,10 +176,13 @@ class VisualHeading:
     # --- Scan-Uhr ---
     def scan_begin(self, speed, direction, fallback_rate):
         """Scan startet: Richtung ab jetzt aus der Zeit (gleichmäßige Drehung)."""
-        key = f"{speed:.3f}"
-        sign = direction * (-1 if self.heading.current()["invert_pan"] else 1)
+        cur = self.heading.current()
+        # Die D4K23 schwenkt gezoomt langsamer (Stufe 14: 5,5 statt 12,2 °/s) -> je Tempo und Zoomstufe lernen
+        step = cur.get("zoom_step")
+        key = f"{speed:.3f}" + (f"@z{int(step)}" if step else "")
+        sign = direction * (-1 if cur["invert_pan"] else 1)
         omega = self.omega.get(key, fallback_rate)
-        if not (0.5 * fallback_rate <= omega <= 2.0 * fallback_rate):  # unplausibel gelernt -> verwerfen
+        if not (0.3 * fallback_rate <= omega <= 2.0 * fallback_rate):  # unplausibel gelernt -> verwerfen
             omega = fallback_rate
             self.omega.pop(key, None)
         now = time.monotonic()
@@ -303,7 +306,7 @@ class VisualHeading:
                 if d13 <= 0 or t3 - t1 <= 0:
                     continue
                 om = d13 / (t3 - t1)  # Drehrate aus erstem und letztem Treffer
-                if not (0.4 * fb < om < 2.5 * fb):
+                if not (0.3 * fb < om < 2.5 * fb):
                     continue
                 if abs(d12 - om * (t2 - t1)) > 2.0:  # mittlerer Treffer muss passen
                     continue

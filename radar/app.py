@@ -13,6 +13,7 @@ from .geometry import CLASS_INFO, TYPICAL_HEIGHT_M, locate
 from .gstcam import GstCamera
 from .heading import HeadingState
 from .onvif import Onvif, creds_from_rtsp
+from .reolink import Reolink
 from .scanner import Scanner
 from .tracker import Tracker
 from .vo import VisualHeading
@@ -37,10 +38,12 @@ class Radar:
         self.tracker = Tracker()
         self.vo = None if test else VisualHeading(self.cam, self.heading)
         self.scanner = Scanner(self)
-        self.onvif = self.ptz_url = None
+        self.onvif = self.ptz_url = self.reolink = None
+        self.lens = None  # letzte Zoom-/Fokusstellung der Kamera
         if not test:
             host, user, pw = creds_from_rtsp(self.cam_cfg["url"])
             self.onvif = Onvif(host, user, pw, port=self.cam_cfg.get("onvif_port", 8000))
+            self.reolink = Reolink(host, user, pw)  # Fokus (ONVIF bietet keinen)
             try:
                 self.ptz_url = self.onvif.services().get(PTZ_NS)
             except Exception as e:  # noqa: BLE001
@@ -103,6 +106,8 @@ class Radar:
         threading.Thread(target=self.detect_loop, daemon=True).start()
         if self.vo:
             threading.Thread(target=self.vo.run, daemon=True).start()
+        if self.reolink:
+            threading.Thread(target=self.lens_loop, daemon=True).start()
 
     def state(self):
         with self.lock:
@@ -119,7 +124,8 @@ class Radar:
                 "detector": self.detector is not None, "ptz": self.ptz_url is not None,
                 "ui_version": int((ROOT / "web" / "index.html").stat().st_mtime),
                 "tracks": tracks, "scan": self.scanner.info(),
-                "vo": self.vo.info() if self.vo else None}
+                "vo": self.vo.info() if self.vo else None,
+                "lens": self.lens}
 
     # --- PTZ ---
     def ptz_move(self, pan, tilt, zoom):
@@ -130,6 +136,13 @@ class Radar:
 
     def zoom_reset(self):
         """Ganz herauszoomen (über den Anschlag hinaus) und Zoomzähler auf 0 setzen."""
+        if self.reolink:
+            try:
+                self.reolink.set_zoom(0)
+                self.heading.set_zoom_step(0)
+                return
+            except Exception:  # noqa: BLE001 - sonst wie früher über ONVIF
+                pass
         if not self.ptz_url:
             raise RuntimeError("PTZ nicht verfügbar")
         total = self.heading.current()["zoom_s_full"] + 1.5
@@ -142,6 +155,36 @@ class Radar:
         self.onvif.stop(self.ptz_url, "000")
         self.heading.stop_move()
         self.heading.update(zoom_t=0.0)
+
+    def autofocus(self):
+        """Autofokus auslösen: Die D4K23 fokussiert neu, wenn ihre Zoomstellung angefahren wird.
+        Daher die aktuelle Zoomstellung erneut anfahren und warten, bis der Fokus ruht."""
+        if not self.reolink:
+            raise RuntimeError("Reolink-Schnittstelle nicht verfügbar")
+        zf = self.reolink.zoom_focus()
+        before = zf["focus"]
+        self.reolink.set_zoom(zf["zoom"])
+        last, still, t0 = None, 0, time.time()
+        while time.time() - t0 < 8.0:
+            time.sleep(0.4)
+            f = self.reolink.zoom_focus()["focus"]
+            still = still + 1 if f == last else 0
+            last = f
+            if still >= 3 and time.time() - t0 > 1.5:
+                break
+        return {"focus_before": before, "focus": last, "zoom_pos": zf["zoom"], "zoom_max": zf["zoom_max"]}
+
+    def lens_loop(self):
+        """Zoom- und Fokusstellung der Kamera abfragen; die echte Zoomstufe ersetzt die Zeitschätzung."""
+        while True:
+            try:
+                zf = self.reolink.zoom_focus()
+                self.lens = zf
+                self.heading.set_zoom_step(zf["zoom"])
+            except Exception as e:  # noqa: BLE001
+                self.lens = {"error": str(e)}
+            _, zoom = self.heading.move_info()
+            time.sleep(0.3 if zoom else 2.0)
 
     def ptz_stop(self):
         if self.ptz_url:
@@ -214,6 +257,13 @@ def create_app(radar):
         with radar.lock:
             radar.tracker.clear()
         return jsonify(ok=True)
+
+    @app.route("/api/autofocus", methods=["POST"])
+    def autofocus():
+        try:
+            return jsonify(ok=True, **radar.autofocus())
+        except Exception as e:  # noqa: BLE001
+            return jsonify(ok=False, error=str(e)), 500
 
     @app.route("/api/zoom_reset", methods=["POST"])
     def zoom_reset():

@@ -27,6 +27,10 @@ DEFAULTS = {
     "zoom_s_full": 5.0,        # Fahrzeit weit -> tele bei Tempo 1 (kalibrieren!)
     "zoom_t": 0.0,             # aktuelle Zoomstellung als Fahrzeit ab weit
     "zoom_curve": [],          # gemessene Vergrößerung [[u, m], ...], leer = linear
+    # echte Zoomstufe der Reolink-API (0..34) -> Vergrößerung, gemessen über Bildmerkmale
+    "zoom_step_curve": [[0, 1.0], [2, 1.11], [4, 1.22], [6, 1.34], [8, 1.45], [10, 1.55], [12, 1.68],
+                        [14, 1.78], [16, 1.89], [18, 2.0], [20, 2.1], [22, 2.22], [24, 2.32], [26, 2.43],
+                        [28, 2.55], [30, 2.68], [32, 2.79], [34, 2.88]],
     "lens_k": 0.1,             # Randkorrektur Weitwinkel (scripts/lens_calib.py)
     "classes": list(DEFAULT_CLASSES),  # angezeigte Objektklassen (COCO-Namen)
 }
@@ -81,6 +85,24 @@ def optics(s, zoom_t):
     fr = m / math.tan(math.radians(s["hfov_wide_deg"] / 2 / (1 + k_wide)))  # Rand bei weit = hfov/2
     k = k_wide * max(0.0, 1 - (m - 1) / max(1e-6, m_max - 1))                 # Verzerrung nimmt mit Zoom ab
     return fr, k, 2 * math.degrees(math.atan(1 / fr)) * (1 + k)
+
+
+def zoom_t_for_step(s, step):
+    """Echte Zoomstufe (Reolink) -> zoom_t: Vergrößerung aus zoom_step_curve, dann die
+    Fahrzeit suchen, deren Vergrößerung (zoom_curve) dazu passt."""
+    curve = s.get("zoom_step_curve") or []
+    if len(curve) < 2:
+        return None
+    m = curve[-1][1]
+    for (z0, m0), (z1, m1) in zip(curve, curve[1:]):
+        if step <= z1:
+            m = m0 + (m1 - m0) * (max(step, z0) - z0) / max(1e-9, z1 - z0)
+            break
+    lo, hi = 0.0, 1.0
+    for _ in range(40):  # magnification ist monoton steigend
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if magnification(s, mid) < m else (lo, mid)
+    return (lo + hi) / 2 * s["zoom_s_full"]
 
 
 def hfov_for(s, zoom_t):
@@ -149,6 +171,18 @@ class HeadingState:
             with self.lock:
                 sign = -1 if self.s["invert_pan"] else 1
                 self.s["heading_deg"] = (self.s["heading_deg"] + sign * pan_rate(self.s, pan) * dt) % 360
+
+    def set_zoom_step(self, step):
+        """Gemessene Zoomstufe übernehmen (ersetzt die Zeitschätzung)."""
+        with self.lock:
+            zt = zoom_t_for_step(self.s, step)
+            if zt is None:
+                return
+            self.s["zoom_t"] = zt
+            self.s["zoom_step"] = step
+            if self._move:  # laufende Fahrt ab jetzt weiterzählen, nicht doppelt
+                self._move = (time.monotonic(), self._move[1], self._move[2])
+            self._maybe_save()
 
     def _maybe_save(self):
         if time.monotonic() - self._last_save > 5:
