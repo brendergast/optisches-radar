@@ -12,6 +12,8 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 from .config import ROOT, load_config
 from .geometry import CLASS_INFO, TYPICAL_HEIGHT_M, locate
 from .gstcam import GstCamera
+from .follow import Follow
+from .goto import Goto
 from .heading import HeadingState
 from .imtrack import ImageTracker
 from .onvif import Onvif, creds_from_rtsp
@@ -42,6 +44,8 @@ class Radar:
         self.thumbs = {}  # tid -> (jpeg, version, oben/unten angeschnitten, Schärfe)
         self.vo = None if test else VisualHeading(self.cam, self.heading)
         self.scanner = Scanner(self)
+        self.goto = Goto(self)
+        self.follow = Follow(self)
         self.onvif = self.ptz_url = self.reolink = None
         self.lens = None  # letzte Zoom-/Fokusstellung der Kamera
         if not test:
@@ -181,6 +185,8 @@ class Radar:
                 "tracks": tracks, "scan": self.scanner.info(),
                 "vo": self.vo.info() if self.vo else None,
                 "lens": self.lens,
+                "goto": self.goto.info(),
+                "follow": self.follow.info(),
                 "raw": {"seq": res["seq"], "t_frame": res.get("t_frame"), "cam": res.get("cam"),
                         "dets": res.get("raw", [])}}
 
@@ -241,7 +247,7 @@ class Radar:
             except Exception as e:  # noqa: BLE001
                 self.lens = {"error": str(e)}
             _, zoom = self.heading.move_info()
-            time.sleep(0.3 if zoom else 2.0)
+            time.sleep(0.3 if zoom or self.follow.active else 2.0)  # beim Verfolgen zoomt die Kamera
 
     def ptz_stop(self):
         if self.ptz_url:
@@ -275,6 +281,8 @@ def create_app(radar):
         d = request.get_json(force=True)
         try:
             radar.scanner.stop()  # Handsteuerung beendet den Scan
+            radar.goto.cancel()   # und eine laufende Zielfahrt
+            radar.follow.stop(restore=False)  # Hand übernimmt
             if d.get("action") == "stop":
                 radar.ptz_stop()
             else:
@@ -284,11 +292,53 @@ def create_app(radar):
             return jsonify(ok=False, error=str(e)), 500
         return jsonify(ok=True)
 
+    @app.route("/api/goto", methods=["POST"])
+    def goto():
+        """Kamera auf eine Blickrichtung fahren (Doppelklick im Radar); beendet einen laufenden Scan."""
+        d = request.get_json(force=True)
+        if d.get("action") == "stop":
+            radar.goto.cancel()
+            return jsonify(ok=True)
+        if not radar.ptz_url:
+            return jsonify(ok=False, error="PTZ nicht verfügbar"), 500
+        radar.follow.stop(restore=False)
+        radar.scanner.stop()
+        radar.goto.start(float(d["bearing_deg"]))
+        return jsonify(ok=True)
+
+    @app.route("/api/follow", methods=["POST"])
+    def follow():
+        """Objekt verfolgen (Doppelklick in der Tabelle); action=stop: zurück zum vorherigen Betrieb."""
+        d = request.get_json(force=True)
+        try:
+            if d.get("action") == "stop":
+                radar.follow.stop(restore=True)
+            else:
+                if not radar.ptz_url:
+                    raise RuntimeError("PTZ nicht verfügbar")
+                radar.follow.start(int(d["tid"]))
+        except Exception as e:  # noqa: BLE001
+            return jsonify(ok=False, error=str(e)), 400
+        return jsonify(ok=True, follow=radar.follow.info())
+
+    @app.route("/api/level", methods=["POST"])
+    def level():
+        """Ausgangsneigung (die der Referenzbilder) wiederherstellen; Ergebnis: Restabweichung in Grad."""
+        radar.scanner.stop()
+        radar.follow.stop(restore=False)
+        try:
+            dy = radar.follow.level()
+        except Exception as e:  # noqa: BLE001
+            return jsonify(ok=False, error=str(e)), 500
+        return jsonify(ok=dy is not None, residual_deg=dy)
+
     @app.route("/api/scan", methods=["POST"])
     def scan():
         d = request.get_json(force=True)
         try:
             if d.get("action") == "start":
+                radar.goto.cancel()
+                radar.follow.stop(restore=False)
                 radar.scanner.start(d.get("speed"))
             else:
                 radar.scanner.stop()

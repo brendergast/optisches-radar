@@ -204,8 +204,12 @@ class VisualHeading:
         self._fill_img(kf, f, o)
 
     # --- Scan-Uhr ---
-    def scan_begin(self, speed, direction, fallback_rate):
-        """Scan startet: Richtung ab jetzt aus der Zeit (gleichmäßige Drehung)."""
+    def scan_begin(self, speed, direction, fallback_rate, known=False, allow_mapping=True, delay=0.3):
+        """Scan startet: Richtung ab jetzt aus der Zeit (gleichmäßige Drehung).
+
+        known: aktuelle Richtung ist sicher (z. B. Zielfahrt aus dem Stand) -> nicht erst global suchen.
+        allow_mapping: ohne Referenz die erste Runde aufnehmen (nicht bei einer kurzen Zielfahrt).
+        delay: Anlaufzeit der Kamera aus dem Stand (beim Tempowechsel in Fahrt ~0)."""
         cur = self.heading.current()
         # Die D4K23 schwenkt gezoomt langsamer (Stufe 14: 5,5 statt 12,2 °/s) -> je Tempo und Zoomstufe lernen
         step = cur.get("zoom_step")
@@ -218,13 +222,13 @@ class VisualHeading:
         now = time.monotonic()
         with self.lock:
             self.scan = {"key": key, "sign": sign, "omega": omega, "fallback": fallback_rate,
-                         "last_fix_t": now - 1e4,  # Start: sofort global nach Referenzbildern suchen
-                         "t0": now + 0.3,          # Anlaufverzögerung
+                         "last_fix_t": now if known else now - 1e4,  # unbekannt: sofort global suchen
+                         "t0": now + delay,        # Anlaufverzögerung
                          "h0": self.heading.current()["heading_deg"], "fixes": [], "map": None}
-            if self.ref_heading is None:
+            if self.ref_heading is None and allow_mapping:
                 self.ref_heading = self.scan["h0"]
                 self.mapping = True
-            if self.mapping:
+            if self.mapping and allow_mapping:
                 self.kfs = []
                 self.scan["map"] = {"t_start": None}
 
@@ -272,6 +276,8 @@ class VisualHeading:
                 return "saved"
             return h
         # Referenz vorhanden: bei fast deckungsgleichem Referenzbild absolut nachrichten
+        if self.ref_heading is None or not self.kfs:  # (Zielfahrt ohne Referenz: nur Zeit x Drehrate)
+            return h
         since = now - sc.get("last_fix_t", sc["t0"])
         lost = since > 1.5 * 360.0 / sc["omega"]          # lange keine Korrektur: global suchen
         if lost:

@@ -28,6 +28,10 @@
   table.tracks td.num { font-variant-numeric:tabular-nums; }
   table.tracks td { height:64px; }  /* gleiche Zeilenhöhe mit und ohne Vorschaubild */
   td.thumbcell { padding:2px 8px; }
+  #objs tr { cursor:pointer; user-select:none; }
+  #objs tr.following td { background:rgba(88,166,255,.15); }
+  #objs tr.following td:first-child { box-shadow:inset 3px 0 0 #58a6ff; }
+  .badge.b-follow { background:#1f6feb; color:#fff; margin-top:3px; display:inline-block; }
   img.thumb { display:block; height:60px; max-width:100%; border-radius:4px; object-fit:contain; background:#000; }
   tr.inaktiv img.thumb, tr.verloren img.thumb { opacity:.55; }
   img.thumb { cursor:zoom-in; }
@@ -87,7 +91,7 @@
 
   <section class="panel">
     <h2>Radar</h2>
-    <canvas id="radar" width="600" height="600"></canvas>
+    <canvas id="radar" width="600" height="600" title="Doppelklick: Kamera in diese Richtung fahren"></canvas>
   </section>
 
   <section class="panel">
@@ -98,7 +102,7 @@
       <thead><tr><th>#</th><th>Bild</th><th>Objekt</th><th>Status</th><th class="num">Abstand</th><th class="num">Peilung</th><th>Letzter Kontakt</th></tr></thead>
       <tbody id="objs"><tr><td colspan="7" style="color:var(--dim)">keine</td></tr></tbody>
     </table>
-    <p class="hint" style="margin-top:6px">Nicht gesehen beim Überstreichen = verpasster Scan. Ab 3 verpassten Scans inaktiv, nach 5 verpassten Scans oder 5 min ohne Wiederfinden verworfen.</p>
+    <p class="hint" style="margin-top:6px">Doppelklick auf ein Objekt: Kamera fährt es an, verfolgt es und zoomt heran; erneuter Doppelklick: zurück zum Scan wie zuvor.<br>Nicht gesehen beim Überstreichen = verpasster Scan. Ab 3 verpassten Scans inaktiv, nach 5 verpassten Scans oder 5 min ohne Wiederfinden verworfen.</p>
   </section>
 
   <section class="panel">
@@ -195,6 +199,13 @@ function drawRadar() {
   // Mittellinie
   const [hx, hy] = toXY(s.heading_deg, maxR);
   ctx.setLineDash([6, 6]); ctx.beginPath(); ctx.moveTo(c, c); ctx.lineTo(hx, hy); ctx.stroke(); ctx.setLineDash([]);
+  // Ziel einer laufenden Zielfahrt (Doppelklick)
+  if (state.goto && state.goto.target != null) {
+    const [tx, ty] = toXY(state.goto.target, maxR);
+    ctx.strokeStyle = "#58a6ff"; ctx.lineWidth = 2; ctx.setLineDash([3, 5]);
+    ctx.beginPath(); ctx.moveTo(c, c); ctx.lineTo(tx, ty); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = "#58a6ff"; ctx.beginPath(); ctx.arc(tx, ty, 6, 0, 2 * Math.PI); ctx.fill();
+  }
   // Kamera
   ctx.fillStyle = "#e6edf3"; ctx.beginPath(); ctx.arc(c, c, 5, 0, 2 * Math.PI); ctx.fill();
   // Objekte (Lagebild): aktiv gelb, verloren orange, inaktiv grau; gerade im Bild = weißer Ring
@@ -237,6 +248,7 @@ function render() {
   st.push(state.detector ? `Erkennung ${fmt(state.stats.det_fps, 1)} fps` + (state.infer_ms ? ` (${state.infer_ms.toFixed(0)} ms)` : "") : "Erkennung aus");
   st.push(`Blick ${s.heading_deg.toFixed(0)}°, Zoom ${(s.zoom_pos * 100).toFixed(0)} %, Sehfeld ${s.hfov_deg.toFixed(0)}°`);
   if (!state.ptz) st.push("PTZ nicht verfügbar");
+  if (state.follow && state.follow.tid != null) st.push(`<b style="color:#58a6ff">verfolgt Objekt ${state.follow.tid} (${state.follow.status || ""})</b>`);
   $("status").innerHTML = st.join(" · ");
   if (!editing) {
     for (const k of SETTINGS) $(k).value = Math.round(s[k] * 10) / 10;
@@ -252,8 +264,9 @@ function render() {
       (o.drop_in_s != null && o.last_seen_s > 30 ? ` · spätestens in ${ago(o.drop_in_s)}` : "");
     // Vorschaubild: URL wechselt nur, wenn der Server ein neues ausgeschnitten hat (kein Flackern)
     const img = o.thumb_v ? `<img class="thumb" src="/api/thumb/${o.tid}.jpg?v=${o.thumb_v}" alt="">` : "";
-    return `<tr class="${o.status}"><td>${o.tid}</td><td class="thumbcell">${img}</td><td>${o.name}</td>
-      <td><span class="badge b-${o.status}">${o.status}</span></td>
+    const fol = state.follow && state.follow.tid === o.tid;
+    return `<tr class="${o.status}${fol ? " following" : ""}" data-tid="${o.tid}"><td>${o.tid}</td><td class="thumbcell">${img}</td><td>${o.name}</td>
+      <td><span class="badge b-${o.status}">${o.status}</span>${fol ? `<br><span class="badge b-follow">${state.follow.status || "verfolgt"}</span>` : ""}</td>
       <td class="num">${fmt(o.distance_m, 1, " m")}</td><td class="num">${o.bearing_deg.toFixed(0)}°</td>
       <td>${contact}</td></tr>`;
   }).join("");
@@ -448,12 +461,38 @@ document.addEventListener("mousemove", ev => {
   else if (o) showTrack(o, ev.clientX, ev.clientY);
   else if (popMode === "thumb" || popMode === "radar") hidePop();
 });
+// Doppelklick ins Radar: Kamera auf diese Richtung fahren (auf eine Markierung: genau auf das Objekt)
+canvas.addEventListener("dblclick", ev => {
+  ev.preventDefault();
+  hidePop();
+  const r = canvas.getBoundingClientRect();
+  const x = (ev.clientX - r.left) * canvas.width / r.width - canvas.width / 2;
+  const y = (ev.clientY - r.top) * canvas.height / r.height - canvas.height / 2;
+  const o = radarHit(ev);
+  const bearing = o ? o.bearing_deg : ((Math.atan2(y, x) * 180 / Math.PI + 90) % 360 + 360) % 360;
+  api("/api/goto", { bearing_deg: bearing });
+});
 // Tippen auf eine Radarmarkierung (Tablet/Handy): ein-/ausblenden
 canvas.addEventListener("click", ev => {
   const o = radarHit(ev);
   if (!o) { if (popMode === "radar") hidePop(); return; }
   if (popMode === "radar" && pop.dataset.src.startsWith("radar:" + o.tid + ":")) hidePop();
   else showTrack(o, ev.clientX, ev.clientY);
+});
+// Doppelklick auf eine Zeile: Objekt verfolgen / Verfolgung beenden.
+// Selbst erkannt (zwei Klicks auf dasselbe Objekt binnen 450 ms), weil die Tabelle laufend neu aufgebaut
+// wird und der Browser-Doppelklick dann verloren gehen kann.
+let lastRowClick = { tid: null, t: 0 };
+$("objs").addEventListener("click", async ev => {
+  const row = ev.target.closest("tr[data-tid]");
+  if (!row) return;
+  const tid = +row.dataset.tid, now = Date.now();
+  if (lastRowClick.tid !== tid || now - lastRowClick.t > 450) { lastRowClick = { tid, t: now }; return; }
+  lastRowClick = { tid: null, t: 0 };
+  hidePop();
+  const following = state && state.follow && state.follow.tid != null;
+  const r = await api("/api/follow", following ? { action: "stop" } : { tid });
+  if (!r.ok) alert("Verfolgen: " + r.error);
 });
 // Tippen (Tablet/Handy): ein-/ausblenden
 $("objs").addEventListener("click", ev => {
