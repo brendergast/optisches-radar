@@ -71,3 +71,11 @@ def test_duplicates_merged():
     # Richtungsfehler von 5°: darf kein zweites Objekt ergeben
     t = sweep(tr, lambda h: [obj(105.0)] if visible(h, 100) else [], t)
     assert len(tr.snapshot(now=t)) == 1
+
+
+def test_dropped_after_5_minutes():
+    tr = Tracker()
+    tr.update([obj(0.0)], cam(0), now=0.0)
+    tr.update([], cam(180), now=10.0)          # aus dem Blick, kein Scan läuft weiter
+    assert len(tr.snapshot(now=299.0)) == 1
+    assert tr.snapshot(now=301.0) == []

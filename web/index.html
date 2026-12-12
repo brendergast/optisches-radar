@@ -72,7 +72,7 @@
       <thead><tr><th>#</th><th>Objekt</th><th>Status</th><th class="num">Abstand</th><th class="num">Peilung</th><th class="num">Sichtungen</th><th>Letzter Kontakt</th></tr></thead>
       <tbody id="objs"><tr><td colspan="7" style="color:var(--dim)">keine</td></tr></tbody>
     </table>
-    <p class="hint" style="margin-top:6px">Nicht gesehen beim Überstreichen = verpasster Scan. Ab 3 verpassten Scans inaktiv, nach 5 verworfen.</p>
+    <p class="hint" style="margin-top:6px">Nicht gesehen beim Überstreichen = verpasster Scan. Ab 3 verpassten Scans inaktiv, nach 5 verpassten Scans oder 5 min ohne Wiederfinden verworfen.</p>
   </section>
 
   <section class="panel">
@@ -215,7 +215,8 @@ function render() {
   else tb.innerHTML = tracks.map(o => {
     const left = o.drop_after - o.missed;
     const contact = o.current ? "jetzt im Bild" :
-      `vor ${ago(o.last_seen_s)}` + (o.missed ? ` · ${o.missed} Scan${o.missed > 1 ? "s" : ""} verpasst, verworfen in ${left}` : "");
+      `vor ${ago(o.last_seen_s)}` + (o.missed ? ` · ${o.missed} Scan${o.missed > 1 ? "s" : ""} verpasst, verworfen in ${left}` : "") +
+      (o.drop_in_s != null && o.last_seen_s > 30 ? ` · spätestens in ${ago(o.drop_in_s)}` : "");
     return `<tr class="${o.status}"><td>${o.tid}</td><td>${o.name}</td>
       <td><span class="badge b-${o.status}">${o.status}</span></td>
       <td class="num">${fmt(o.distance_m, 1, " m")}</td><td class="num">${o.bearing_deg.toFixed(0)}°</td>

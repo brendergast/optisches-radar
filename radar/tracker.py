@@ -8,6 +8,7 @@ Endet ein Durchgang ohne Sichtung, zählt das als verpasster Scan:
   1-2         -> verloren (Countdown)
   ab 3        -> inaktiv
   ab 5        -> verworfen
+Außerdem wird ein Objekt verworfen, das seit max_age_s (5 min) nicht wiedergefunden wurde.
 """
 import itertools
 import math
@@ -45,10 +46,11 @@ class Track:
             return "aktiv"
         return "inaktiv" if self.missed >= lost_inactive else "verloren"
 
-    def as_dict(self, now, lost_inactive, lost_drop):
+    def as_dict(self, now, lost_inactive, lost_drop, max_age_s=None):
         out = {"tid": self.id, "cls": self.cls, "name": self.name, "bearing_deg": self.bearing,
                "distance_m": self.dist, "score": self.score, "hits": self.hits, "missed": self.missed,
                "status": self.status(lost_inactive), "drop_after": lost_drop,
+               "drop_in_s": None if max_age_s is None else max(0.0, max_age_s - (now - self.last_seen)),
                "last_seen_s": now - self.last_seen, "age_s": now - self.first_seen, "current": self.current}
         if self.dist is not None:
             out["x_m"] = self.dist * math.sin(math.radians(self.bearing))
@@ -57,10 +59,11 @@ class Track:
 
 
 class Tracker:
-    def __init__(self, gate_deg=6.0, gate_rel=0.4, lost_inactive=3, lost_drop=5, static_pass_s=10.0,
+    def __init__(self, gate_deg=6.0, gate_rel=0.4, lost_inactive=3, lost_drop=5, max_age_s=300.0,
+                 static_pass_s=10.0,
                  view_frac=0.8):
         self.gate_deg, self.gate_rel = gate_deg, gate_rel
-        self.lost_inactive, self.lost_drop = lost_inactive, lost_drop
+        self.lost_inactive, self.lost_drop, self.max_age_s = lost_inactive, lost_drop, max_age_s
         self.static_pass_s, self.view_frac = static_pass_s, view_frac
         self.tracks = []
 
@@ -121,7 +124,7 @@ class Tracker:
             elif not inview and t.in_view:
                 self._close_pass(t)
             t.in_view = inview
-        self.tracks = [t for t in self.tracks if t.missed < self.lost_drop]
+        self._expire(now)
         self._merge()
 
     def _merge(self):
@@ -152,9 +155,15 @@ class Tracker:
     def clear(self):
         self.tracks = []
 
+    def _expire(self, now):
+        """Verwerfen: 5 verpasste Scans oder seit max_age_s nicht wiedergefunden."""
+        self.tracks = [t for t in self.tracks if t.missed < self.lost_drop and
+                       (self.max_age_s is None or now - t.last_seen < self.max_age_s)]
+
     def snapshot(self, now=None):
         now = time.time() if now is None else now
         order = {"aktiv": 0, "verloren": 1, "inaktiv": 2}
-        out = [t.as_dict(now, self.lost_inactive, self.lost_drop) for t in self.tracks]
+        self._expire(now)  # auch ohne laufende Erkennung
+        out = [t.as_dict(now, self.lost_inactive, self.lost_drop, self.max_age_s) for t in self.tracks]
         out.sort(key=lambda d: (order[d["status"]], d["distance_m"] if d["distance_m"] is not None else 1e9))
         return out
