@@ -274,8 +274,12 @@ class VisualHeading:
         return h
 
     def _global_search(self, sc, f, h, now):
-        """Richtung unbekannt: reihum gegen alle Referenzbilder; übernehmen, wenn zwei verschiedene
-        Referenzbilder dieselbe Abweichung bestätigen (Schutz vor Verwechslung bei Mustern)."""
+        """Richtung (und ggf. Drehrate) unbekannt: reihum gegen alle Referenzbilder vergleichen.
+
+        Jeder Treffer liefert eine echte Richtung zu einem Zeitpunkt. Aus zwei Treffern an
+        verschiedenen Referenzbildern folgt die Drehrate; übernommen wird erst, wenn ein dritter
+        Treffer dazu passt (Schutz vor Verwechslung bei Mustern und vor falscher Drehrate).
+        """
         cand = sc.setdefault("cand", [])
         i0 = sc.get("rr", 0)
         for j in range(3):
@@ -283,21 +287,33 @@ class VisualHeading:
             o, n = self._rotation(kf, f, min_inl=40)
             if o is None or abs(o) > FIX_MAX_OFF_DEG:
                 continue
-            err = wrap((self.kf_heading(kf) + o) % 360 - h)
-            cand.append((now, id(kf), err))
+            cand.append((now, id(kf), (self.kf_heading(kf) + o) % 360))
         sc["rr"] = (i0 + 3) % len(self.kfs)
-        cand[:] = [c for c in cand if now - c[0] < 20]
-        for t1, k1, e1 in cand:
-            for t2, k2, e2 in cand:
-                if k1 != k2 and abs(wrap(e1 - e2)) < 2.0:
-                    # beide Abweichungen beziehen sich auf die Uhr, die seither unverändert läuft
-                    err = wrap(e1 + wrap(e2 - e1) / 2)
-                    sc["h0"] = (self._scan_heading(sc, now) + err) % 360
-                    sc["t0"], sc["last_fix_t"] = now, now
-                    cand.clear()
-                    self.fixes += 1
-                    self.last_fix = (time.time(), err)
-                    return sc["h0"]
+        fb = sc["fallback"]
+        # Zeitfenster so kurz, dass auch bei 2,5-facher Drehrate weniger als eine halbe Runde dazwischen liegt
+        cand[:] = [c for c in cand if now - c[0] < 0.45 * 360.0 / (2.5 * fb)]
+        if len(cand) < 3:
+            return h
+        t3, k3, h3 = cand[-1]
+        for i, (t1, k1, h1) in enumerate(cand[:-1]):
+            for t2, k2, h2 in cand[i + 1:-1]:
+                if len({k1, k2, k3}) < 3 or t3 - t1 < 0.5:
+                    continue
+                d12, d13 = sc["sign"] * wrap(h2 - h1), sc["sign"] * wrap(h3 - h1)
+                if d13 <= 0 or t3 - t1 <= 0:
+                    continue
+                om = d13 / (t3 - t1)  # Drehrate aus erstem und letztem Treffer
+                if not (0.4 * fb < om < 2.5 * fb):
+                    continue
+                if abs(d12 - om * (t2 - t1)) > 2.0:  # mittlerer Treffer muss passen
+                    continue
+                err = wrap(h3 - h)
+                sc["omega"], sc["h0"], sc["t0"], sc["last_fix_t"] = om, h3, now, now
+                self.omega[sc["key"]] = om
+                cand.clear()
+                self.fixes += 1
+                self.last_fix = (time.time(), err)
+                return h3
         return h
 
     # --- Schleife ---
