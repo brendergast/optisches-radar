@@ -68,7 +68,9 @@ def locate(det, img_w, img_h, cam):
     x1, y1, x2, y2 = det["box"]
     f = cam["focal_rel"] * img_w / 2          # Brennweite der Bildmitte in Pixeln
     h_px = max(1.0, y2 - y1)
-    cut = y1 <= 2 or y2 >= img_h - 2          # Box am Rand abgeschnitten -> Abstand unsicher
+    my, mx = 0.01 * img_h, 0.01 * img_w
+    cut = y1 <= my or y2 >= img_h - my        # oben/unten abgeschnitten -> Abstand unsicher
+    edge = x1 <= mx or x2 >= img_w - mx       # links/rechts abgeschnitten -> Mitte und Größe falsch
     h_real = TYPICAL_HEIGHT_M.get(det["cls"])
     dist = f * h_real / h_px if h_real else None
     dx = (x1 + x2) / 2 - img_w / 2
@@ -76,7 +78,7 @@ def locate(det, img_w, img_h, cam):
     off = math.degrees(math.atan(dx / f)) * (1 + cam["distortion_k"] * xn * xn)
     bearing = (cam["heading_deg"] + off) % 360
     width_deg = math.degrees(math.atan((x2 - x1) / f))
-    out = dict(det, offset_deg=off, bearing_deg=bearing, distance_m=dist, truncated=cut, width_deg=width_deg,
+    out = dict(det, offset_deg=off, bearing_deg=bearing, distance_m=dist, truncated=cut, edge=edge, width_deg=width_deg,
                name=CLASSES_DE.get(det["cls"], det["cls"]))
     if dist is not None:
         out["x_m"] = dist * math.sin(math.radians(bearing))

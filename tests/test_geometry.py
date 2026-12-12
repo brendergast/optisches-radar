@@ -49,3 +49,14 @@ def test_lens_k_keeps_edge():
     assert abs(c["hfov_deg"] - 96.0) < 1e-6
     det = {"box": [w - 2, 1000, w + 2, 1200], "score": 0.9, "cls": "car"}
     assert abs(locate(det, w, h, c)["offset_deg"] - 48.0) < 1e-6
+
+
+def test_edge_flags():
+    w, h = 3840, 2160
+    c = cam(0.0)
+    mid = locate({"box": [1800, 500, 2000, 1500], "score": 0.9, "cls": "person"}, w, h, c)
+    left = locate({"box": [0, 500, 200, 1500], "score": 0.9, "cls": "person"}, w, h, c)
+    bottom = locate({"box": [1800, 500, 2000, h], "score": 0.9, "cls": "person"}, w, h, c)
+    assert not mid["edge"] and not mid["truncated"]
+    assert left["edge"] and not left["truncated"]
+    assert bottom["truncated"] and not bottom["edge"]

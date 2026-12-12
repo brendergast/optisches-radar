@@ -255,11 +255,15 @@ function drawBoxes() {
   for (const o of state.objects) {
     if (!o.box) continue;
     const [x1, y1, x2, y2] = o.box, x = x1 * sx, y = y1 * sy;
-    c.strokeStyle = "#ffd33d"; c.strokeRect(x, y, (x2 - x1) * sx, (y2 - y1) * sy);
-    const label = `${o.id} ${o.name} ${o.distance_m != null ? o.distance_m.toFixed(1) + " m" : ""}`;
+    // Randobjekte (angeschnitten oder im Scan am Bildrand) werden nicht verfolgt: grau gestrichelt
+    const col = o.ignored ? "#8b949e" : "#ffd33d";
+    if (o.ignored) c.setLineDash([8, 6]);
+    c.strokeStyle = col; c.strokeRect(x, y, (x2 - x1) * sx, (y2 - y1) * sy); c.setLineDash([]);
+    const label = o.ignored ? `${o.name} · Rand` :
+      `${o.id} ${o.name} ${o.distance_m != null && !o.truncated ? o.distance_m.toFixed(1) + " m" : ""}`;
     const tw = c.measureText(label).width + 8, ty = Math.max(18, y);
     c.fillStyle = "rgba(0,0,0,.65)"; c.fillRect(x, ty - 18, tw, 18);
-    c.fillStyle = "#ffd33d"; c.fillText(label, x + 4, ty - 2);
+    c.fillStyle = col; c.fillText(label, x + 4, ty - 2);
   }
 }
 

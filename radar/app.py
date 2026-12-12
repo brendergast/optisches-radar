@@ -63,16 +63,40 @@ class Radar:
             h, w = frame.shape[:2]
             objs = [locate(d, w, h, st) for d in dets]
             objs.sort(key=lambda o: o["distance_m"] if o["distance_m"] is not None else 1e9)
+            usable = [self._for_tracking(o, w) for o in objs]
             with self.lock:
-                self.tracker.update(objs, st, classes=st["classes"])
-            for o in objs:
+                self.tracker.update([u for u in usable if u is not None], st, classes=st["classes"])
+            for o, u in zip(objs, usable):
+                o["tid"] = u.get("tid") if u is not None else None
                 o["id"] = o["tid"]
+                o["ignored"] = u is None
             with self.lock:
                 self.result = {"objects": objs, "t": time.time(), "infer_ms": ms, "img": [w, h], "seq": seq}
             n += 1
             if time.time() - t0 >= 2:
                 self.det_fps = n / (time.time() - t0)
                 n, t0 = 0, time.time()
+
+    EDGE_ZONE = 0.8  # im Scan nur Erkennungen aus den inneren 80 % der Bildbreite verwenden
+
+    def _for_tracking(self, o, w):
+        """Erkennung für die Objektverfolgung aufbereiten oder verwerfen (None).
+
+        - links/rechts angeschnitten: Boxmitte und -größe falsch -> nicht verwenden
+          (beim Scan kommt das Objekt ohnehin gleich vollständig ins Bild)
+        - im Scan zusätzlich nur aus der Bildmitte: am Rand ist die Peilung (Objektivverzerrung)
+          am ungenauesten, und das Objekt wird ohnehin weiter innen gesehen
+        - oben/unten angeschnitten: Peilung gut, Abstand nicht -> ohne Abstand verwenden
+        """
+        if o["edge"]:
+            return None
+        if self.scanner.running:
+            x1, _, x2, _ = o["box"]
+            if abs((x1 + x2) / 2 - w / 2) / (w / 2) > self.EDGE_ZONE:
+                return None
+        if o["truncated"]:
+            return dict(o, distance_m=None)
+        return o
 
     def start(self):
         threading.Thread(target=self.cam.run_forever, daemon=True).start()
@@ -86,7 +110,7 @@ class Radar:
             tracks = self.tracker.snapshot()
         age = time.time() - self.cam.jpeg_t if self.cam.jpeg_t else None
         objs = [{k: o.get(k) for k in ("id", "name", "cls", "score", "distance_m", "bearing_deg",
-                                       "offset_deg", "x_m", "y_m", "truncated", "box")} for o in res["objects"]]
+                                       "offset_deg", "x_m", "y_m", "truncated", "edge", "ignored", "box")} for o in res["objects"]]
         stats = {"cam_fps": self.cam.fps["preview"], "det_fps": self.det_fps}
         objs = [dict(o, tid=r.get("tid")) for o, r in zip(objs, res["objects"])]
         return {"settings": self.heading.current(), "objects": objs, "infer_ms": res["infer_ms"],
