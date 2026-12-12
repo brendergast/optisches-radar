@@ -93,7 +93,7 @@ class Radar:
                 self.det_fps = n / (time.time() - t0)
                 n, t0 = 0, time.time()
 
-    THUMB_H = 120        # Höhe der Vorschaubilder in Pixeln
+    THUMB_H = 360        # Höhe der Vorschaubilder in Pixeln (in der Tabelle klein, beim Überfahren groß)
     THUMB_EVERY_S = 1.0     # Vorschaubild höchstens so oft erneuern
     THUMB_MAX_AGE_S = 15.0  # spätestens dann auch ein unschärferes nehmen (aktueller Anblick)
 
@@ -114,10 +114,13 @@ class Radar:
         if x2 - x1 < 4 or y2 - y1 < 4:
             return
         crop = frame[y1:y2, x1:x2, :3]
-        s = self.THUMB_H / (y2 - y1)
-        tw = max(1, min(2 * self.THUMB_H, int((x2 - x1) * s)))
-        small = cv2.resize(crop, (tw, self.THUMB_H), interpolation=cv2.INTER_AREA)
-        sharp = float(cv2.Laplacian(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var())
+        th = min(self.THUMB_H, y2 - y1)  # nicht hochskalieren
+        s = th / (y2 - y1)
+        tw = max(1, min(2 * th, int((x2 - x1) * s)))
+        small = cv2.resize(crop, (tw, th), interpolation=cv2.INTER_AREA)
+        # Schärfe immer in derselben Größe messen, sonst sind verschieden große Ausschnitte nicht vergleichbar
+        probe = cv2.resize(small, (max(1, tw * 120 // th), 120), interpolation=cv2.INTER_AREA)
+        sharp = float(cv2.Laplacian(cv2.cvtColor(probe, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var())
         if old and now - old[1] < self.THUMB_MAX_AGE_S:
             if sharp < 0.7 * old[3] or (cut and not old[2]):
                 return
@@ -312,6 +315,22 @@ def create_app(radar):
             radar.tracker.clear()
             radar.imtracker.clear()
         return jsonify(ok=True)
+
+    @app.route("/api/reference/images")
+    def reference_images():
+        """Referenzbilder (nach Richtung sortiert) für die Vorschau an „Referenz setzen“."""
+        if not radar.vo:
+            return jsonify(images=[])
+        h = radar.heading.current()["heading_deg"]
+        return jsonify(heading=h, images=[{"i": i, "heading": round(hd, 1), "img": img is not None}
+                                          for i, hd, img in radar.vo.ref_images()])
+
+    @app.route("/api/reference/img/<int:i>.jpg")
+    def reference_img(i):
+        imgs = {k: img for k, _, img in (radar.vo.ref_images() if radar.vo else [])}
+        if not imgs.get(i):
+            return Response(status=404)
+        return Response(imgs[i], mimetype="image/jpeg", headers={"Cache-Control": "no-cache"})
 
     @app.route("/api/thumb/<int:tid>.jpg")
     def thumb(tid):

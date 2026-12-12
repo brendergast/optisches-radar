@@ -56,6 +56,7 @@ class VisualHeading:
         self.omega = {}        # gelernte Drehrate (°/s) je Tempo, Schlüssel "0.050"
         self.fixes = 0
         self.error = None
+        self._img_dirty, self._img_saved = False, 0.0
         self._load()
 
     # --- Merkmale ---
@@ -72,7 +73,34 @@ class VisualHeading:
         fr, k, _ = optics(st, st["zoom_t"])
         dx = (x - WORK_W / 2) / (WORK_W / 2)
         ang = np.degrees(np.arctan(dx / fr)) * (1 + k * dx * dx)
-        return {"ang": ang, "des": des}
+        return {"ang": ang, "des": des, "jpg": jpg}
+
+    @staticmethod
+    def _img(f):
+        """Kleines Vorschaubild (320x180) eines Referenzbildes für die Anzeige."""
+        im = cv2.imdecode(np.frombuffer(f["jpg"], np.uint8), cv2.IMREAD_REDUCED_COLOR_4)
+        if im is None:
+            return None
+        if im.shape[1] != 320:
+            im = cv2.resize(im, (320, 180), interpolation=cv2.INTER_AREA)
+        ok, b = cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        return b.tobytes() if ok else None
+
+    def _fill_img(self, kf, f, o):
+        """Bild zum Referenzbild nachtragen bzw. durch ein deckungsgleicheres ersetzen
+        (ältere Referenzen enthalten nur Merkmale)."""
+        if kf.get("img") is None or abs(o) < abs(kf.get("img_o", 99.0)) - 0.2:
+            if kf.get("img") is None:
+                self._img_dirty = True
+            kf["img"], kf["img_o"] = self._img(f), o
+
+    def ref_images(self):
+        """Referenzbilder für die Anzeige: [(index, Richtung, Bild oder None)], nach Richtung sortiert."""
+        with self.lock:
+            if self.ref_heading is None:
+                return []
+            out = [(i, self.kf_heading(k), k.get("img")) for i, k in enumerate(self.kfs) if k.get("acc") is not None]
+        return sorted(out, key=lambda x: x[1])
 
     def _rotation(self, a, b, min_inl=15):
         """Drehung (Grad) von Bild a nach Bild b; + = Kamera nach rechts. None, wenn unsicher."""
@@ -117,7 +145,8 @@ class VisualHeading:
     def _save(self):
         with self.lock:
             data = {"gain": self.gain, "omega": self.omega, "ref_heading": self.ref_heading, "mapping": self.mapping, "loop_err": self.loop_err,
-                    "kfs": [{"acc": k["acc"], "ang": k["ang"], "des": k["des"]} for k in self.kfs]}
+                    "kfs": [{"acc": k["acc"], "ang": k["ang"], "des": k["des"], "img": k.get("img"),
+                             "img_o": k.get("img_o", 99.0)} for k in self.kfs]}
         REF_FILE.parent.mkdir(exist_ok=True)
         REF_FILE.write_bytes(pickle.dumps(data))
 
@@ -137,7 +166,7 @@ class VisualHeading:
         """Erste Runde: Referenzbilder ablegen, beim Rundenschluss Fehler verteilen."""
         if not self.kfs or min(abs(self.acc - k["acc"]) for k in self.kfs) >= KF_SPACING_DEG:
             if abs(self.acc) < 330:
-                self.kfs.append({"acc": self.acc, "ang": f["ang"], "des": f["des"]})
+                self.kfs.append({"acc": self.acc, "ang": f["ang"], "des": f["des"], "img": self._img(f), "img_o": 0.0})
                 return True
         if abs(self.acc) >= 330 and self.kfs:
             o, n = self._rotation(self.kfs[0], f, min_inl=25)
@@ -172,6 +201,7 @@ class VisualHeading:
         self.heading.rotate(err)
         self.acc += err
         self.last_fix = (time.time(), err)
+        self._fill_img(kf, f, o)
 
     # --- Scan-Uhr ---
     def scan_begin(self, speed, direction, fallback_rate):
@@ -216,11 +246,11 @@ class VisualHeading:
                 return h
             if mp["t_start"] is None:
                 mp["t_start"], mp["left"], mp["ref"] = now, False, h
-                self.kfs = [{"t": now, "acc": 0.0, "ang": f["ang"], "des": f["des"]}]
+                self.kfs = [{"t": now, "acc": 0.0, "ang": f["ang"], "des": f["des"], "img": self._img(f), "img_o": 0.0}]
                 return h
             k0 = self.kfs[0]
             if sc["omega"] * (now - self.kfs[-1]["t"]) >= SCAN_KF_SPACING_DEG:
-                self.kfs.append({"t": now, "acc": None, "ang": f["ang"], "des": f["des"]})
+                self.kfs.append({"t": now, "acc": None, "ang": f["ang"], "des": f["des"], "img": self._img(f), "img_o": 0.0})
             # Rundenschluss rein am Bild: erstes Referenzbild erst aus dem Blick, dann wieder deckungsgleich
             o, n = self._rotation(k0, f, min_inl=30)
             if not mp["left"]:
@@ -270,6 +300,7 @@ class VisualHeading:
                         sc["omega"] = med
                         self.omega[sc["key"]] = med
             kf["last"] = (now, o)
+            self._fill_img(kf, f, o)
             sc["h0"], sc["t0"], sc["last_fix_t"] = h_true, now, now
             self.fixes += 1
             self.last_fix = (time.time(), err)
@@ -356,7 +387,8 @@ class VisualHeading:
                     self.rate = self.scan["sign"] * self.scan["omega"] if self.scan else 0.0
                 self.heading.set_heading(h)
                 self.last_ok = time.time()
-                if res == "saved":
+                if res == "saved" or (self._img_dirty and time.monotonic() - self._img_saved > 20):
+                    self._img_dirty, self._img_saved = False, time.monotonic()
                     self._save()
                 self.prev = None
                 continue

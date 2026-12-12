@@ -30,6 +30,21 @@
   td.thumbcell { padding:2px 8px; }
   img.thumb { display:block; height:60px; max-width:100%; border-radius:4px; object-fit:contain; background:#000; }
   tr.inaktiv img.thumb, tr.verloren img.thumb { opacity:.55; }
+  img.thumb { cursor:zoom-in; }
+  /* Einblendung: vergrößertes Vorschaubild bzw. Referenzbilder */
+  #pop { position:fixed; z-index:50; display:none; background:var(--panel); border:1px solid var(--line);
+         border-radius:8px; padding:8px; box-shadow:0 8px 30px rgba(0,0,0,.6); pointer-events:none; }
+  #pop img.big { display:block; max-height:min(360px, 60vh); max-width:min(480px, 80vw); border-radius:4px; }
+  #pop .cap { color:var(--dim); font-size:12px; margin-top:4px; }
+  #pop .refs { display:grid; grid-template-columns:repeat(auto-fill, 160px); gap:6px; width:min(1040px, 90vw);
+               max-height:70vh; overflow:hidden; }
+  #pop .ref { position:relative; width:160px; height:90px; background:#000; border-radius:4px; overflow:hidden;
+              border:2px solid transparent; }
+  #pop .ref.now { border-color:var(--obj); }
+  #pop .ref img { width:100%; height:100%; object-fit:cover; display:block; }
+  #pop .ref span { position:absolute; left:4px; bottom:2px; font-size:12px; color:#fff; text-shadow:0 0 3px #000, 0 0 3px #000; }
+  #pop .ref em { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+                 color:var(--dim); font-size:11px; font-style:normal; text-align:center; padding:4px; }
   .hint { color:var(--warn); font-size:12px; }
   .ptz { display:grid; grid-template-columns:repeat(3,44px); gap:6px; justify-content:start; }
   button { background:#21262d; color:var(--fg); border:1px solid var(--line); border-radius:6px; height:40px; font-size:16px; cursor:pointer; user-select:none; touch-action:none; }
@@ -134,6 +149,7 @@
   </section>
 </main>
 
+<div id="pop"></div>  <!-- Einblendungen; muss vor dem Skript stehen -->
 <script>
 const $ = (id) => document.getElementById(id);
 const canvas = $("radar"), ctx = canvas.getContext("2d");
@@ -145,6 +161,7 @@ async function api(path, body) {
   return r.json();
 }
 
+let radarMarks = [];
 function drawRadar() {
   const W = canvas.width, c = W / 2, R = W / 2 - 30;
   ctx.clearRect(0, 0, W, W);
@@ -182,6 +199,7 @@ function drawRadar() {
   ctx.fillStyle = "#e6edf3"; ctx.beginPath(); ctx.arc(c, c, 5, 0, 2 * Math.PI); ctx.fill();
   // Objekte (Lagebild): aktiv gelb, verloren orange, inaktiv grau; gerade im Bild = weißer Ring
   const COL = { aktiv: "#ffd33d", verloren: "#f0883e", inaktiv: "#6e7681" };
+  radarMarks = [];  // Markierungen für das Überfahren mit der Maus (Canvas-Koordinaten)
   for (const o of [...(state.tracks || [])].reverse()) {
     const col = COL[o.status];
     if (o.distance_m == null) {  // kein Abstand bekannt: Peilstrich am Rand
@@ -189,9 +207,11 @@ function drawRadar() {
       ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
       ctx.fillStyle = "#e6edf3"; ctx.font = "12px system-ui"; ctx.textAlign = "left"; ctx.textBaseline = "middle";
       ctx.fillText(o.tid + " " + o.name, x0 + 6, y0);
+      radarMarks.push({ x: (x0 + x1) / 2, y: (y0 + y1) / 2, r: 16, o });
       continue;
     }
     const [x, y] = toXY(o.bearing_deg, o.distance_m);
+    radarMarks.push({ x, y, r: 14, o });
     ctx.globalAlpha = o.status === "inaktiv" ? 0.6 : 1;
     ctx.fillStyle = o.distance_m > maxR ? "#8b949e" : col;
     ctx.beginPath(); ctx.arc(x, y, 8, 0, 2 * Math.PI); ctx.fill();
@@ -349,7 +369,99 @@ showSpeed();
 $("scan_speed").addEventListener("input", showSpeed);
 $("scan_speed").addEventListener("change", () => { if (state && state.scan && state.scan.running) api("/api/scan", { action: "start", speed: scanSpeed() }); });
 $("scan_btn").addEventListener("click", () => api("/api/scan", { action: state && state.scan && state.scan.running ? "stop" : "start", speed: scanSpeed() }));
-$("ref_set").addEventListener("click", () => api("/api/reference", { action: "set", heading_deg: +$("heading_deg").value }));
+$("ref_set").addEventListener("click", () => {
+  // Rückfrage: beim Überfahren wird die Referenz gezeigt, ein versehentlicher Klick würde sie ersetzen
+  hidePop();
+  if (!confirm("Alle Referenzbilder ersetzen? Danach braucht der Scan eine volle Runde, um die Referenz neu aufzunehmen.")) return;
+  api("/api/reference", { action: "set", heading_deg: +$("heading_deg").value });
+});
+
+// --- Einblendungen ---
+const pop = $("pop");
+let popMode = null;
+function placePop(x, y) {  // neben den Mauszeiger, aber im Fenster
+  const r = pop.getBoundingClientRect(), m = 12;
+  let left = x + 16, top = y + 16;
+  if (left + r.width > innerWidth - m) left = Math.max(m, x - r.width - 16);
+  if (top + r.height > innerHeight - m) top = Math.max(m, innerHeight - r.height - m);
+  pop.style.left = left + "px"; pop.style.top = top + "px";
+}
+function hidePop() { pop.style.display = "none"; popMode = null; }
+
+// Referenzbilder beim Überfahren von „Referenz setzen“ (360° in Blickrichtungs-Reihenfolge)
+$("ref_set").addEventListener("mouseenter", async ev => {
+  popMode = "ref";
+  const r = await api("/api/reference/images");
+  if (popMode !== "ref") return;
+  const imgs = r.images || [];
+  const near = imgs.length ? imgs.reduce((a, b) =>
+    Math.abs(((b.heading - r.heading + 540) % 360) - 180) < Math.abs(((a.heading - r.heading + 540) % 360) - 180) ? b : a) : null;
+  const t = Date.now();
+  pop.innerHTML = !imgs.length ? '<div class="cap">Keine Referenz gesetzt.</div>' :
+    `<div class="refs">${imgs.map(k => `<div class="ref${k === near ? " now" : ""}">` +
+      (k.img ? `<img src="/api/reference/img/${k.i}.jpg?t=${t}" alt="">` : "<em>Bild folgt beim nächsten Scan</em>") +
+      `<span>${k.heading.toFixed(0)}°</span></div>`).join("")}</div>
+     <div class="cap">${imgs.length} Referenzbilder · gelb umrandet: aktuelle Blickrichtung · „Referenz setzen“ ersetzt alle</div>`;
+  pop.style.display = "block";
+  const b = $("ref_set").getBoundingClientRect();
+  placePop(b.left, b.bottom);
+});
+$("ref_set").addEventListener("mouseleave", () => { if (popMode === "ref") hidePop(); });
+
+// Vorschaubilder der Objekttabelle beim Überfahren vergrößern
+function showThumb(img, x, y) {
+  const row = img.closest("tr"), name = row ? row.children[2].textContent : "";
+  if (popMode !== "thumb" || pop.dataset.src !== img.src) {
+    pop.innerHTML = `<img class="big" src="${img.src}" alt=""><div class="cap">${row ? row.children[0].textContent : ""} ${name}</div>`;
+    pop.dataset.src = img.src;
+  }
+  popMode = "thumb"; pop.style.display = "block"; placePop(x, y);
+}
+// Objekt unter dem Mauszeiger im Radar (nächste Markierung im Trefferkreis)
+function radarHit(ev) {
+  const r = canvas.getBoundingClientRect();
+  const x = (ev.clientX - r.left) * canvas.width / r.width, y = (ev.clientY - r.top) * canvas.height / r.height;
+  let best = null, bd = Infinity;
+  for (const m of radarMarks) {
+    const d = Math.hypot(m.x - x, m.y - y);
+    if (d <= m.r && d < bd) { best = m; bd = d; }
+  }
+  return best && best.o;
+}
+function showTrack(o, x, y) {
+  const key = "radar:" + o.tid + ":" + (o.thumb_v || "");
+  if (popMode !== "radar" || pop.dataset.src !== key) {
+    const info = `${o.tid} ${o.name} · ${o.status} · ${o.bearing_deg.toFixed(0)}°` +
+      (o.distance_m != null ? ` · ${o.distance_m.toFixed(1)} m` : "") +
+      (o.current ? " · jetzt im Bild" : ` · vor ${ago(o.last_seen_s)}`);
+    pop.innerHTML = (o.thumb_v ? `<img class="big" src="/api/thumb/${o.tid}.jpg?v=${o.thumb_v}" alt="">` :
+      '<div class="cap">kein Bild</div>') + `<div class="cap">${info}</div>`;
+    pop.dataset.src = key;
+  }
+  popMode = "radar"; pop.style.display = "block"; placePop(x, y);
+}
+document.addEventListener("mousemove", ev => {
+  const img = ev.target.closest && ev.target.closest("img.thumb");
+  const o = !img && ev.target === canvas ? radarHit(ev) : null;
+  canvas.style.cursor = o ? "zoom-in" : "";
+  if (img) showThumb(img, ev.clientX, ev.clientY);
+  else if (o) showTrack(o, ev.clientX, ev.clientY);
+  else if (popMode === "thumb" || popMode === "radar") hidePop();
+});
+// Tippen auf eine Radarmarkierung (Tablet/Handy): ein-/ausblenden
+canvas.addEventListener("click", ev => {
+  const o = radarHit(ev);
+  if (!o) { if (popMode === "radar") hidePop(); return; }
+  if (popMode === "radar" && pop.dataset.src.startsWith("radar:" + o.tid + ":")) hidePop();
+  else showTrack(o, ev.clientX, ev.clientY);
+});
+// Tippen (Tablet/Handy): ein-/ausblenden
+$("objs").addEventListener("click", ev => {
+  const img = ev.target.closest("img.thumb");
+  if (!img) return;
+  if (popMode === "thumb" && pop.dataset.src === img.src) hidePop();
+  else { const r = img.getBoundingClientRect(); showThumb(img, r.right, r.top); }
+});
 $("ref_clear").addEventListener("click", () => api("/api/reference", { action: "clear" }));
 $("tracks_clear").addEventListener("click", () => api("/api/tracks/clear", {}));
 
