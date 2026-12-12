@@ -90,7 +90,7 @@
     <h2>Steuerung &amp; Einstellungen</h2>
     <div class="scanbar">
       <button id="scan_btn">▶ Scan starten</button>
-      <label style="flex-direction:row;align-items:center;gap:6px">Scan-Tempo <input id="scan_speed" type="range" min="0.02" max="1" step="0.01" value="0.05"> <span id="scan_speed_v"></span></label>
+      <label style="flex-direction:row;align-items:center;gap:6px">Scan-Tempo <input id="scan_speed" type="range" min="0.02" max="1" step="0.01" value="0.05"> <span id="scan_speed_v" style="display:inline-block;min-width:3em;font-variant-numeric:tabular-nums"></span></label>
       <span class="info" id="scan_info"></span>
     </div>
     <div class="scanbar">
@@ -340,7 +340,8 @@ const scanSpeed = () => +$("scan_speed").value;
 const FAST_SCAN = 0.2;
 const showSpeed = () => {
   const v = scanSpeed(), fast = v >= FAST_SCAN - 1e-9;
-  $("scan_speed_v").textContent = v.toFixed(2) + (fast ? " – zu schnell für genaue Ausrichtung" : "");
+  $("scan_speed_v").textContent = v.toFixed(2);  // ohne Zusatztext: der Regler darf nicht springen
+  $("scan_speed").title = fast ? "zu schnell für genaue Ausrichtung" : "";
   $("scan_speed_v").style.color = fast ? "var(--err, #f85149)" : "";
   $("scan_speed").style.accentColor = fast ? "#f85149" : "";
 };
