@@ -10,8 +10,8 @@ from radar.heading import DEFAULTS, optics  # noqa: E402
 CURVE = [[0.0, 1.0], [0.5, 1.6], [1.0, 2.85]]
 
 
-def cam(zoom_t=0.0, heading=0.0, curve=CURVE):
-    s = dict(DEFAULTS, zoom_curve=curve, zoom_s_full=12.0, zoom_t=zoom_t, heading_deg=heading)
+def cam(zoom_t=0.0, heading=0.0, curve=CURVE, lens_k=0.0):
+    s = dict(DEFAULTS, zoom_curve=curve, zoom_s_full=12.0, zoom_t=zoom_t, heading_deg=heading, lens_k=lens_k)
     s["focal_rel"], s["distortion_k"], s["hfov_deg"] = optics(s, zoom_t)
     return s
 
@@ -41,3 +41,11 @@ def test_edge_bearing_matches_fov():
         det = {"box": [w - 2, 1000, w + 2, 1200], "score": 0.9, "cls": "car"}  # Mitte genau am Rand
         o = locate(det, w, h, c)
         assert abs(o["offset_deg"] - c["hfov_deg"] / 2) < 1e-6
+
+
+def test_lens_k_keeps_edge():
+    w, h = 3840, 2160
+    c = cam(0.0, lens_k=0.1)
+    assert abs(c["hfov_deg"] - 96.0) < 1e-6
+    det = {"box": [w - 2, 1000, w + 2, 1200], "score": 0.9, "cls": "car"}
+    assert abs(locate(det, w, h, c)["offset_deg"] - 48.0) < 1e-6

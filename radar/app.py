@@ -9,10 +9,13 @@ import time
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 from .config import ROOT, load_config
-from .geometry import TYPICAL_HEIGHT_M, locate
+from .geometry import CLASS_INFO, TYPICAL_HEIGHT_M, locate
 from .gstcam import GstCamera
 from .heading import HeadingState
 from .onvif import Onvif, creds_from_rtsp
+from .scanner import Scanner
+from .tracker import Tracker
+from .vo import VisualHeading
 
 PTZ_NS = "http://www.onvif.org/ver20/ptz/wsdl"
 
@@ -30,7 +33,10 @@ class Radar:
         self.detector = None
         if engine:
             from .detector import Detector
-            self.detector = Detector(engine, classes=set(TYPICAL_HEIGHT_M))
+            self.detector = Detector(engine)
+        self.tracker = Tracker()
+        self.vo = None if test else VisualHeading(self.cam, self.heading)
+        self.scanner = Scanner(self)
         self.onvif = self.ptz_url = None
         if not test:
             host, user, pw = creds_from_rtsp(self.cam_cfg["url"])
@@ -50,15 +56,17 @@ class Radar:
             seq, frame = self.cam.wait_frame(seq, timeout=1.0)
             if frame is None:
                 continue
-            ts = time.time()
-            dets = self.detector.detect(frame)
-            ms = (time.time() - ts) * 1000
             st = self.heading.current()
+            ts = time.time()
+            dets = self.detector.detect(frame, classes=st["classes"])
+            ms = (time.time() - ts) * 1000
             h, w = frame.shape[:2]
             objs = [locate(d, w, h, st) for d in dets]
             objs.sort(key=lambda o: o["distance_m"] if o["distance_m"] is not None else 1e9)
-            for i, o in enumerate(objs, 1):
-                o["id"] = i
+            with self.lock:
+                self.tracker.update(objs, st, classes=st["classes"])
+            for o in objs:
+                o["id"] = o["tid"]
             with self.lock:
                 self.result = {"objects": objs, "t": time.time(), "infer_ms": ms, "img": [w, h], "seq": seq}
             n += 1
@@ -69,18 +77,25 @@ class Radar:
     def start(self):
         threading.Thread(target=self.cam.run_forever, daemon=True).start()
         threading.Thread(target=self.detect_loop, daemon=True).start()
+        if self.vo:
+            threading.Thread(target=self.vo.run, daemon=True).start()
 
     def state(self):
         with self.lock:
             res = dict(self.result)
+            tracks = self.tracker.snapshot()
         age = time.time() - self.cam.jpeg_t if self.cam.jpeg_t else None
         objs = [{k: o.get(k) for k in ("id", "name", "cls", "score", "distance_m", "bearing_deg",
                                        "offset_deg", "x_m", "y_m", "truncated", "box")} for o in res["objects"]]
         stats = {"cam_fps": self.cam.fps["preview"], "det_fps": self.det_fps}
+        objs = [dict(o, tid=r.get("tid")) for o, r in zip(objs, res["objects"])]
         return {"settings": self.heading.current(), "objects": objs, "infer_ms": res["infer_ms"],
                 "img": res["img"], "frame_age_s": age, "stats": stats,
                 "error": self.error or self.cam.error,
-                "detector": self.detector is not None, "ptz": self.ptz_url is not None}
+                "detector": self.detector is not None, "ptz": self.ptz_url is not None,
+                "ui_version": int((ROOT / "web" / "index.html").stat().st_mtime),
+                "tracks": tracks, "scan": self.scanner.info(),
+                "vo": self.vo.info() if self.vo else None}
 
     # --- PTZ ---
     def ptz_move(self, pan, tilt, zoom):
@@ -135,6 +150,7 @@ def create_app(radar):
     def ptz():
         d = request.get_json(force=True)
         try:
+            radar.scanner.stop()  # Handsteuerung beendet den Scan
             if d.get("action") == "stop":
                 radar.ptz_stop()
             else:
@@ -144,14 +160,55 @@ def create_app(radar):
             return jsonify(ok=False, error=str(e)), 500
         return jsonify(ok=True)
 
+    @app.route("/api/scan", methods=["POST"])
+    def scan():
+        d = request.get_json(force=True)
+        try:
+            if d.get("action") == "start":
+                radar.scanner.start(d.get("speed"))
+            else:
+                radar.scanner.stop()
+        except Exception as e:  # noqa: BLE001
+            return jsonify(ok=False, error=str(e)), 500
+        return jsonify(ok=True, scan=radar.scanner.info())
+
+    @app.route("/api/reference", methods=["POST"])
+    def reference():
+        """Aktuelles Bild wird Referenz; Blickrichtung = heading_deg (oder die aktuelle)."""
+        d = request.get_json(force=True)
+        if not radar.vo:
+            return jsonify(ok=False, error="keine Kamera"), 400
+        if d.get("action") == "clear":
+            radar.vo.clear_reference()
+        else:
+            h = d.get("heading_deg")
+            radar.vo.set_reference(float(h) if h is not None else radar.heading.current()["heading_deg"])
+        return jsonify(ok=True, vo=radar.vo.info())
+
+    @app.route("/api/tracks/clear", methods=["POST"])
+    def tracks_clear():
+        with radar.lock:
+            radar.tracker.clear()
+        return jsonify(ok=True)
+
     @app.route("/api/zoom_reset", methods=["POST"])
     def zoom_reset():
         threading.Thread(target=radar.zoom_reset, daemon=True).start()
         return jsonify(ok=True)
 
+    @app.route("/api/classes")
+    def classes():
+        """Alle Klassen mit deutschem Namen, Gruppe und ob es einen Abstand gibt."""
+        return jsonify([{"cls": k, "name": n, "group": g, "distance": k in TYPICAL_HEIGHT_M}
+                        for k, (n, g) in CLASS_INFO.items()])
+
     @app.route("/api/settings", methods=["POST"])
     def settings():
-        radar.heading.update(**request.get_json(force=True))
+        d = request.get_json(force=True)
+        old = radar.heading.current()["heading_deg"]
+        radar.heading.update(**d)
+        if radar.vo and d.get("heading_deg") is not None:  # Handkorrektur: Referenzbilder mitdrehen
+            radar.vo.shift((radar.heading.current()["heading_deg"] - old + 180) % 360 - 180)
         return jsonify(radar.heading.current())
 
     return app

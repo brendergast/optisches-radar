@@ -93,7 +93,9 @@ class Detector:
         x = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32)
         return x, r
 
-    def detect(self, img):
+    def detect(self, img, classes=None):
+        """classes: Menge erlaubter Klassennamen für diesen Aufruf (None = Voreinstellung)."""
+        allowed = self.classes if classes is None else set(classes)
         x, r = self._preprocess(img)
         in_idx = [i for i in range(self.engine.num_bindings) if self.engine.binding_is_input(i)][0]
         out_idx = 1 - in_idx
@@ -104,6 +106,9 @@ class Detector:
         xy = (out[:, :2] + self.grids) * self.strides
         wh = np.exp(out[:, 2:4]) * self.strides
         scores = out[:, 4:5] * out[:, 5:]
+        if allowed is not None:  # nicht gewählte Klassen vor NMS entfernen, damit sie nichts verdrängen
+            mask = np.array([n in allowed for n in COCO], dtype=np.float32)
+            scores = scores * mask
         cls = scores.argmax(1)
         sc = scores[np.arange(len(cls)), cls]
         keep = sc > self.conf
@@ -114,8 +119,6 @@ class Detector:
             idx = cv2.dnn.NMSBoxes(boxes.tolist(), sc.tolist(), self.conf, self.nms)
             for i in np.array(idx).flatten():
                 name = COCO[cls[i]]
-                if self.classes and name not in self.classes:
-                    continue
                 bx, by, bw, bh = boxes[i]
                 res.append({"box": [float(bx), float(by), float(bx + bw), float(by + bh)],
                             "score": float(sc[i]), "cls": name})

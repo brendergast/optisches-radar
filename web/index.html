@@ -30,6 +30,19 @@
   input[type=number] { width:90px; background:#0d1117; color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:4px; }
   .settings { display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; }
   #speed { width:120px; }
+  .clsgroups { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:10px 18px; margin-top:8px; }
+  .clsgroups fieldset { border:1px solid var(--line); border-radius:6px; padding:6px 10px; margin:0; }
+  .clsgroups legend { color:var(--dim); font-size:12px; padding:0 4px; cursor:pointer; }
+  .clsgroups label.cls { flex-direction:row; align-items:center; gap:6px; font-size:13px; color:var(--fg); padding:1px 0; }
+  .clsgroups .nod { color:var(--dim); font-size:11px; }
+  .clsbar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .clsbar button { height:28px; font-size:13px; padding:0 10px; }
+  .badge { display:inline-block; padding:1px 7px; border-radius:10px; font-size:12px; font-weight:600; }
+  .b-aktiv { background:#238636; color:#fff; } .b-verloren { background:#d29922; color:#000; } .b-inaktiv { background:#484f58; color:#e6edf3; }
+  tr.inaktiv td { color:var(--dim); }
+  .scanbar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
+  .scanbar button { height:32px; font-size:14px; padding:0 12px; }
+  .info { color:var(--dim); font-size:13px; }
   @media (max-width: 900px) { main { grid-template-columns:1fr; } }
 </style>
 </head>
@@ -54,15 +67,26 @@
   </section>
 
   <section class="panel">
-    <h2>Erkannte Objekte</h2>
+    <h2>Objekte <button id="tracks_clear" style="height:24px;font-size:12px;padding:0 8px;float:right">Liste leeren</button></h2>
     <table>
-      <thead><tr><th>#</th><th>Objekt</th><th class="num">Sicherheit</th><th class="num">Abstand</th><th class="num">Peilung</th><th class="num">Abweichung</th><th></th></tr></thead>
+      <thead><tr><th>#</th><th>Objekt</th><th>Status</th><th class="num">Abstand</th><th class="num">Peilung</th><th class="num">Sichtungen</th><th>Letzter Kontakt</th></tr></thead>
       <tbody id="objs"><tr><td colspan="7" style="color:var(--dim)">keine</td></tr></tbody>
     </table>
+    <p class="hint" style="margin-top:6px">Nicht gesehen beim Überstreichen = verpasster Scan. Ab 3 verpassten Scans inaktiv, nach 5 verworfen.</p>
   </section>
 
   <section class="panel">
     <h2>Steuerung &amp; Einstellungen</h2>
+    <div class="scanbar">
+      <button id="scan_btn">▶ Scan starten</button>
+      <label style="flex-direction:row;align-items:center;gap:6px">Scan-Tempo <input id="scan_speed" type="range" min="0.02" max="0.3" step="0.01" value="0.05"> <span id="scan_speed_v"></span></label>
+      <span class="info" id="scan_info"></span>
+    </div>
+    <div class="scanbar">
+      <button id="ref_set" title="Aktuelles Bild wird Referenz, Blickrichtung = Eingabefeld Blickrichtung">Referenz setzen</button>
+      <button id="ref_clear">Referenz löschen</button>
+      <span class="info" id="ref_info"></span>
+    </div>
     <div class="row">
       <div>
         <div class="ptz">
@@ -84,6 +108,14 @@
         <button id="save" style="height:30px;font-size:13px;padding:0 12px">Übernehmen</button>
       </div>
     </div>
+    <h2 style="margin-top:14px">Objektklassen</h2>
+    <div class="clsbar">
+      <button id="cls_default">Standard</button><button id="cls_all">Alle</button><button id="cls_none">Keine</button>
+      <span id="cls_count" style="color:var(--dim);font-size:13px"></span>
+    </div>
+    <div class="clsgroups" id="clsgroups"></div>
+    <p class="hint" style="margin-top:6px">Änderungen gelten sofort. Klassen mit „(kein Abstand)“ haben keine typische Größe;
+      sie erscheinen in der Tabelle und im Radar als Peilstrich am Rand.</p>
     <p class="hint">Die Kamera meldet ihre Position nicht. Die Blickrichtung wird aus Tempo × Zeit mitgerechnet und
       stimmt nur, wenn ausschließlich hier geschwenkt wird. Bei Abweichung Blickrichtung korrigieren.
       Abstände sind Schätzungen über typische Objektgrößen.</p>
@@ -136,25 +168,37 @@ function drawRadar() {
   ctx.setLineDash([6, 6]); ctx.beginPath(); ctx.moveTo(c, c); ctx.lineTo(hx, hy); ctx.stroke(); ctx.setLineDash([]);
   // Kamera
   ctx.fillStyle = "#e6edf3"; ctx.beginPath(); ctx.arc(c, c, 5, 0, 2 * Math.PI); ctx.fill();
-  // Objekte
-  for (const o of state.objects) {
-    if (o.distance_m == null) continue;
+  // Objekte (Lagebild): aktiv gelb, verloren orange, inaktiv grau; gerade im Bild = weißer Ring
+  const COL = { aktiv: "#ffd33d", verloren: "#f0883e", inaktiv: "#6e7681" };
+  for (const o of [...(state.tracks || [])].reverse()) {
+    const col = COL[o.status];
+    if (o.distance_m == null) {  // kein Abstand bekannt: Peilstrich am Rand
+      const [x0, y0] = toXY(o.bearing_deg, maxR * 0.9), [x1, y1] = toXY(o.bearing_deg, maxR);
+      ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+      ctx.fillStyle = "#e6edf3"; ctx.font = "12px system-ui"; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+      ctx.fillText(o.tid + " " + o.name, x0 + 6, y0);
+      continue;
+    }
     const [x, y] = toXY(o.bearing_deg, o.distance_m);
-    const out = o.distance_m > maxR;
-    ctx.fillStyle = out ? "#8b949e" : "#ffd33d";
-    ctx.beginPath(); ctx.arc(x, y, 7, 0, 2 * Math.PI); ctx.fill();
+    ctx.globalAlpha = o.status === "inaktiv" ? 0.6 : 1;
+    ctx.fillStyle = o.distance_m > maxR ? "#8b949e" : col;
+    ctx.beginPath(); ctx.arc(x, y, 8, 0, 2 * Math.PI); ctx.fill();
+    if (o.current) { ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 11, 0, 2 * Math.PI); ctx.stroke(); }
     ctx.fillStyle = "#0d1117"; ctx.font = "bold 11px system-ui"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.fillText(o.id, x, y);
+    ctx.fillText(o.tid, x, y);
     ctx.fillStyle = "#e6edf3"; ctx.font = "12px system-ui"; ctx.textAlign = "left";
-    ctx.fillText(o.name, x + 10, y);
+    ctx.fillText(o.name, x + 13, y);
+    ctx.globalAlpha = 1;
   }
   ctx.textBaseline = "alphabetic";
 }
 
+function ago(s) { return s < 60 ? `${s.toFixed(0)} s` : s < 3600 ? `${(s / 60).toFixed(0)} min` : `${(s / 3600).toFixed(1)} h`; }
 function fmt(v, d = 1, unit = "") { return v == null ? "–" : v.toFixed(d) + unit; }
 
 function render() {
   const s = state.settings;
+  syncClasses(s);
   const st = [];
   if (state.error) st.push(`<span class="err">${state.error}</span>`);
   st.push(`Kamera ${fmt(state.stats.cam_fps, 1)} fps`);
@@ -166,12 +210,36 @@ function render() {
     for (const k of SETTINGS) $(k).value = Math.round(s[k] * 10) / 10;
     $("invert_pan").checked = s.invert_pan;
   }
-  const tb = $("objs");
-  if (!state.objects.length) tb.innerHTML = '<tr><td colspan="7" style="color:var(--dim)">keine</td></tr>';
-  else tb.innerHTML = state.objects.map(o => `<tr><td>${o.id}</td><td>${o.name}</td>
-      <td class="num">${(o.score * 100).toFixed(0)} %</td><td class="num">${fmt(o.distance_m, 1, " m")}</td>
-      <td class="num">${o.bearing_deg.toFixed(0)}°</td><td class="num">${o.offset_deg >= 0 ? "+" : ""}${o.offset_deg.toFixed(1)}°</td>
-      <td class="hint">${o.truncated ? "angeschnitten – Abstand unsicher" : ""}</td></tr>`).join("");
+  const tb = $("objs"), tracks = state.tracks || [];
+  if (!tracks.length) tb.innerHTML = '<tr><td colspan="7" style="color:var(--dim)">keine</td></tr>';
+  else tb.innerHTML = tracks.map(o => {
+    const left = o.drop_after - o.missed;
+    const contact = o.current ? "jetzt im Bild" :
+      `vor ${ago(o.last_seen_s)}` + (o.missed ? ` · ${o.missed} Scan${o.missed > 1 ? "s" : ""} verpasst, verworfen in ${left}` : "");
+    return `<tr class="${o.status}"><td>${o.tid}</td><td>${o.name}</td>
+      <td><span class="badge b-${o.status}">${o.status}</span></td>
+      <td class="num">${fmt(o.distance_m, 1, " m")}</td><td class="num">${o.bearing_deg.toFixed(0)}°</td>
+      <td class="num">${o.hits}</td><td>${contact}</td></tr>`;
+  }).join("");
+  // Scan + Referenz
+  const sc = state.scan;
+  if (sc) {
+    $("scan_btn").textContent = sc.running ? "■ Scan stoppen" : "▶ Scan starten";
+    $("scan_btn").classList.toggle("on", sc.running);
+    $("scan_info").textContent = (sc.running ? `läuft ${sc.direction > 0 ? "→" : "←"} · ` : "") +
+      `Scan ${sc.scans + (sc.running ? 1 : 0)} · ${sc.progress_deg.toFixed(0)}° von 360°` + (sc.reversals ? ` · ${sc.reversals}× Anschlag` : "");
+  }
+  const vo = state.vo;
+  if (vo) {
+    let t = vo.image_ok ? "Bildmessung ok" : "Bildmessung aus (Tempo × Zeit)";
+    if (!vo.reference) t += " · keine Referenz";
+    else {
+      t += ` · Referenz: ${vo.keyframes} Bilder`;
+      t += vo.mapping ? " · erste Runde läuft" : (vo.loop_err_deg != null ? ` · Runde geschlossen (Abweichung ${vo.loop_err_deg.toFixed(1)}°)` : "");
+      if (vo.last_fix_s != null) t += ` · nachgerichtet vor ${ago(vo.last_fix_s)} (${vo.last_fix_deg >= 0 ? "+" : ""}${vo.last_fix_deg.toFixed(1)}°)`;
+    }
+    $("ref_info").textContent = t;
+  }
   drawRadar();
   drawBoxes();
 }
@@ -195,7 +263,12 @@ function drawBoxes() {
 }
 
 async function poll() {
-  try { state = await api("/api/state"); render(); }
+  try {
+    state = await api("/api/state");
+    // Seite wurde auf dem Jetson aktualisiert -> neu laden, damit immer die aktuelle Oberfläche läuft
+    if (state.ui_version) { if (!window.UI_VERSION) window.UI_VERSION = state.ui_version; else if (state.ui_version !== window.UI_VERSION) location.reload(); }
+    render();
+  }
   catch (e) { $("status").innerHTML = '<span class="err">keine Verbindung</span>'; }
   setTimeout(poll, 150);
 }
@@ -227,6 +300,49 @@ for (const k of [...SETTINGS, "invert_pan"]) {
   $(k).addEventListener("blur", () => setTimeout(() => editing = document.activeElement && [...SETTINGS, "invert_pan"].includes(document.activeElement.id), 0));
 }
 $("zoomreset").addEventListener("click", () => api("/api/zoom_reset", {}));
+const scanSpeed = () => +$("scan_speed").value;
+const showSpeed = () => $("scan_speed_v").textContent = scanSpeed().toFixed(2);
+showSpeed();
+$("scan_speed").addEventListener("input", showSpeed);
+$("scan_speed").addEventListener("change", () => { if (state && state.scan && state.scan.running) api("/api/scan", { action: "start", speed: scanSpeed() }); });
+$("scan_btn").addEventListener("click", () => api("/api/scan", { action: state && state.scan && state.scan.running ? "stop" : "start", speed: scanSpeed() }));
+$("ref_set").addEventListener("click", () => api("/api/reference", { action: "set", heading_deg: +$("heading_deg").value }));
+$("ref_clear").addEventListener("click", () => api("/api/reference", { action: "clear" }));
+$("tracks_clear").addEventListener("click", () => api("/api/tracks/clear", {}));
+
+// Objektklassen
+const DEFAULT_CLASSES = ["person", "bicycle", "car", "motorcycle", "bus", "truck", "dog", "cat"];
+let CLASSES = [], clsBusy = 0;
+async function loadClasses() {
+  CLASSES = await api("/api/classes");
+  const groups = {};
+  for (const c of CLASSES) (groups[c.group] ||= []).push(c);
+  $("clsgroups").innerHTML = Object.entries(groups).map(([g, list]) => `
+    <fieldset><legend title="Gruppe an/aus">${g}</legend>
+      ${list.map(c => `<label class="cls"><input type="checkbox" data-cls="${c.cls}">${c.name}${c.distance ? "" : ' <span class="nod">(kein Abstand)</span>'}</label>`).join("")}
+    </fieldset>`).join("");
+  for (const lg of document.querySelectorAll("#clsgroups legend")) lg.addEventListener("click", () => {
+    const boxes = [...lg.parentElement.querySelectorAll("input")];
+    const on = !boxes.every(b => b.checked);
+    boxes.forEach(b => b.checked = on); saveClasses();
+  });
+  for (const b of document.querySelectorAll("#clsgroups input")) b.addEventListener("change", saveClasses);
+}
+function selectedClasses() { return [...document.querySelectorAll("#clsgroups input:checked")].map(b => b.dataset.cls); }
+function setClasses(list) { for (const b of document.querySelectorAll("#clsgroups input")) b.checked = list.includes(b.dataset.cls); }
+async function saveClasses() {
+  clsBusy++;
+  try { await api("/api/settings", { classes: selectedClasses() }); } finally { clsBusy--; }
+}
+function syncClasses(s) {
+  if (clsBusy || !s.classes) return;
+  setClasses(s.classes);
+  $("cls_count").textContent = `${s.classes.length} von ${CLASSES.length} ausgewählt`;
+}
+$("cls_default").addEventListener("click", () => { setClasses(DEFAULT_CLASSES); saveClasses(); });
+$("cls_all").addEventListener("click", () => { setClasses(CLASSES.map(c => c.cls)); saveClasses(); });
+$("cls_none").addEventListener("click", () => { setClasses([]); saveClasses(); });
+loadClasses();
 $("save").addEventListener("click", async () => {
   const body = {}; for (const k of SETTINGS) body[k] = +$(k).value;
   body.invert_pan = $("invert_pan").checked;

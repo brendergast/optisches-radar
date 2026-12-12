@@ -13,6 +13,8 @@ import time
 
 from .config import ROOT
 
+from .geometry import CLASS_INFO, DEFAULT_CLASSES
+
 STATE_FILE = ROOT / "output" / "state.json"
 DEFAULTS = {
     "heading_deg": 0.0,        # aktuelle Blickrichtung (0 = Referenz, z. B. Nord)
@@ -25,6 +27,8 @@ DEFAULTS = {
     "zoom_s_full": 5.0,        # Fahrzeit weit -> tele bei Tempo 1 (kalibrieren!)
     "zoom_t": 0.0,             # aktuelle Zoomstellung als Fahrzeit ab weit
     "zoom_curve": [],          # gemessene Vergrößerung [[u, m], ...], leer = linear
+    "lens_k": 0.1,             # Randkorrektur Weitwinkel (scripts/lens_calib.py)
+    "classes": list(DEFAULT_CLASSES),  # angezeigte Objektklassen (COCO-Namen)
 }
 PTZ_TIMEOUT_S = 5.0            # Kamera stoppt selbst nach 5 s (DefaultPTZTimeout)
 
@@ -72,9 +76,11 @@ def optics(s, zoom_t):
     fr: Brennweite relativ zur halben Bildbreite (f_px = fr * W/2); k: Randkorrektur (0).
     """
     u = zoom_t / max(1e-6, s["zoom_s_full"])
-    fr = magnification(s, u) / math.tan(math.radians(s["hfov_wide_deg"]) / 2)
-    k = 0.0
-    return fr, k, 2 * math.degrees(math.atan(1 / fr))
+    m, m_max = magnification(s, u), _m_max(s)
+    k_wide = s.get("lens_k", 0.0)
+    fr = m / math.tan(math.radians(s["hfov_wide_deg"] / 2 / (1 + k_wide)))  # Rand bei weit = hfov/2
+    k = k_wide * max(0.0, 1 - (m - 1) / max(1e-6, m_max - 1))                 # Verzerrung nimmt mit Zoom ab
+    return fr, k, 2 * math.degrees(math.atan(1 / fr)) * (1 + k)
 
 
 def hfov_for(s, zoom_t):
@@ -93,8 +99,11 @@ class HeadingState:
             except ValueError:
                 pass
         self._move = None  # (startzeit, pan-tempo, zoom-tempo)
+        self.vo_mode = False  # True: Schwenk misst radar.vo aus dem Bild, keine Rechnung Tempo x Zeit
+        self._last_save = 0.0
 
     def _save(self):
+        self._last_save = time.monotonic()
         STATE_FILE.parent.mkdir(exist_ok=True)
         STATE_FILE.write_text(json.dumps(self.s, indent=2))
 
@@ -103,7 +112,8 @@ class HeadingState:
         t0, pan, zoom = move
         dt = min(now - t0, PTZ_TIMEOUT_S)
         sign = -1 if s["invert_pan"] else 1
-        s["heading_deg"] = (s["heading_deg"] + sign * pan_rate(s, pan) * dt) % 360
+        if not self.vo_mode:
+            s["heading_deg"] = (s["heading_deg"] + sign * pan_rate(s, pan) * dt) % 360
         s["zoom_t"] = max(0.0, min(s["zoom_s_full"], s["zoom_t"] + zoom * dt))
 
     def start_move(self, pan=0.0, zoom=0.0):
@@ -112,6 +122,37 @@ class HeadingState:
             if self._move:
                 self._apply(self.s, self._move, now)
             self._move = (now, pan, zoom) if (pan or zoom) else None
+
+    # --- für die bildbasierte Drehmessung (radar.vo) ---
+    def move_info(self):
+        """(pan-tempo, zoom-tempo) der laufenden Bewegung oder (0, 0)."""
+        with self.lock:
+            m = self._move
+            if not m or time.monotonic() - m[0] > PTZ_TIMEOUT_S:
+                return 0.0, 0.0
+            return m[1], m[2]
+
+    def rotate(self, d_deg):
+        with self.lock:
+            self.s["heading_deg"] = (self.s["heading_deg"] + d_deg) % 360
+            self._maybe_save()
+
+    def set_heading(self, h):
+        with self.lock:
+            self.s["heading_deg"] = h % 360
+            self._maybe_save()
+
+    def dead_reckon(self, dt):
+        """Ersatz, wenn das Bild keine Messung liefert: Tempo x Zeit der laufenden Bewegung."""
+        pan, _ = self.move_info()
+        if pan:
+            with self.lock:
+                sign = -1 if self.s["invert_pan"] else 1
+                self.s["heading_deg"] = (self.s["heading_deg"] + sign * pan_rate(self.s, pan) * dt) % 360
+
+    def _maybe_save(self):
+        if time.monotonic() - self._last_save > 5:
+            self._save()
 
     def stop_move(self):
         with self.lock:
@@ -136,6 +177,7 @@ class HeadingState:
             for k, v in kw.items():
                 if k in DEFAULTS and v is not None:
                     self.s[k] = v if isinstance(DEFAULTS[k], list) else type(DEFAULTS[k])(v)
+            self.s["classes"] = [c for c in self.s["classes"] if c in CLASS_INFO]
             self.s["heading_deg"] %= 360
             self.s["zoom_t"] = max(0.0, min(self.s["zoom_s_full"], self.s["zoom_t"]))
             self._save()
