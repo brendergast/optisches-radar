@@ -1,6 +1,6 @@
 """Objekterkennung mit YOLOX (ONNX -> TensorRT-Engine), GPU-Speicher über ctypes/libcudart.
 
-TensorRT liegt entpackt unter third_party/tensorrt (siehe scripts/env.sh).
+TensorRT 8.5.2 und CUDA 11.4 kommen aus JetPack (apt: nvidia-tensorrt, python3-libnvinfer).
 """
 import ctypes
 from pathlib import Path
@@ -87,7 +87,8 @@ class Detector:
         r = min(self.size / h, self.size / w)
         canvas = np.full((self.size, self.size, 3), 114, np.uint8)
         nh, nw = int(h * r), int(w * r)
-        canvas[:nh, :nw] = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        small = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        canvas[:nh, :nw] = small[:, :, :3]  # BGRx -> BGR erst nach dem Verkleinern
         # YOLOX erwartet BGR, 0..255, CHW
         x = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32)
         return x, r

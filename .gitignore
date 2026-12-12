@@ -5,7 +5,6 @@ output/
 *.engine
 *.onnx
 config.local.yaml
-third_party/
 models/
 *.swp
 *.swo

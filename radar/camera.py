@@ -1,4 +1,11 @@
+import re
+
 import cv2
+
+
+def mask_credentials(text):
+    """Benutzer/Passwort in rtsp://-URLs verdecken (für Logs und Fehlermeldungen)."""
+    return re.sub(r"(rtsps?://)[^/@\s]*@", r"\1***@", text)
 
 
 def rtsp_pipeline(url, codec="h264", width=None, height=None, latency_ms=200):
@@ -9,10 +16,14 @@ def rtsp_pipeline(url, codec="h264", width=None, height=None, latency_ms=200):
     """
     depay = "rtph265depay ! h265parse" if codec == "h265" else "rtph264depay ! h264parse"
     size = f",width={width},height={height}" if width and height else ""
+    # Video explizit auswählen; Tonspur (Reolink: AAC) in fakesink, sonst bricht
+    # der Stream je nach Reihenfolge der Pads mit "not-linked" ab. TCP ist robuster als UDP.
     return (
-        f"rtspsrc location={url} latency={latency_ms} ! {depay} ! nvv4l2decoder ! "
+        f"rtspsrc location={url} latency={latency_ms} protocols=tcp name=src "
+        f"src. ! application/x-rtp,media=video ! {depay} ! nvv4l2decoder ! "
         f"nvvidconv ! video/x-raw,format=BGRx{size} ! "
-        "videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false"
+        "videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false "
+        "src. ! application/x-rtp,media=audio ! fakesink sync=false"
     )
 
 
@@ -35,5 +46,5 @@ def open_camera(cam_cfg, test=False):
                              cam_cfg.get("latency_ms", 200))
     cap = cv2.VideoCapture(pipe, cv2.CAP_GSTREAMER)
     if not cap.isOpened():
-        raise RuntimeError("Kamera/Pipeline konnte nicht geöffnet werden:\n" + pipe)
+        raise RuntimeError("Kamera/Pipeline konnte nicht geöffnet werden:\n" + mask_credentials(pipe))
     return cap

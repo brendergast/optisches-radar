@@ -15,7 +15,7 @@
   main { display:grid; grid-template-columns: minmax(0,1.6fr) minmax(320px,1fr); gap:12px; padding:12px; }
   .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px; }
   .panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--dim); margin:0 0 8px; }
-  #cam { width:100%; display:block; border-radius:4px; background:#000; aspect-ratio:16/9; object-fit:contain; }
+  #cam { width:100%; height:auto; display:block; border-radius:4px; background:#000; aspect-ratio:16/9; object-fit:contain; }
   #radar { width:100%; aspect-ratio:1/1; display:block; }
   table { width:100%; border-collapse:collapse; font-variant-numeric: tabular-nums; }
   th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); }
@@ -41,7 +41,11 @@
 <main>
   <section class="panel">
     <h2>Kontrollbild</h2>
-    <img id="cam" src="/stream.mjpg" alt="Kamerabild">
+    <div style="position:relative">
+      <img id="cam" alt="Kamerabild">
+      <canvas id="boxes" width="1280" height="720" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"></canvas>
+      <div id="stale" style="display:none;position:absolute;top:8px;left:8px;background:rgba(210,153,34,.9);color:#000;padding:2px 8px;border-radius:4px;font-size:12px">Bild veraltet – verbinde neu …</div>
+    </div>
   </section>
 
   <section class="panel">
@@ -166,12 +170,31 @@ function render() {
       <td class="num">${o.bearing_deg.toFixed(0)}°</td><td class="num">${o.offset_deg >= 0 ? "+" : ""}${o.offset_deg.toFixed(1)}°</td>
       <td class="hint">${o.truncated ? "angeschnitten – Abstand unsicher" : ""}</td></tr>`).join("");
   drawRadar();
+  drawBoxes();
+}
+
+// Erkennungsrahmen über dem Kamerabild (Bild kommt unverändert aus dem Hardware-Encoder)
+function drawBoxes() {
+  const cv = $("boxes"), c = cv.getContext("2d");
+  c.clearRect(0, 0, cv.width, cv.height);
+  if (!state || !state.img[0]) return;
+  const sx = cv.width / state.img[0], sy = cv.height / state.img[1];
+  c.lineWidth = 2; c.font = "bold 15px system-ui"; c.textBaseline = "bottom";
+  for (const o of state.objects) {
+    if (!o.box) continue;
+    const [x1, y1, x2, y2] = o.box, x = x1 * sx, y = y1 * sy;
+    c.strokeStyle = "#ffd33d"; c.strokeRect(x, y, (x2 - x1) * sx, (y2 - y1) * sy);
+    const label = `${o.id} ${o.name} ${o.distance_m != null ? o.distance_m.toFixed(1) + " m" : ""}`;
+    const tw = c.measureText(label).width + 8, ty = Math.max(18, y);
+    c.fillStyle = "rgba(0,0,0,.65)"; c.fillRect(x, ty - 18, tw, 18);
+    c.fillStyle = "#ffd33d"; c.fillText(label, x + 4, ty - 2);
+  }
 }
 
 async function poll() {
   try { state = await api("/api/state"); render(); }
   catch (e) { $("status").innerHTML = '<span class="err">keine Verbindung</span>'; }
-  setTimeout(poll, 300);
+  setTimeout(poll, 150);
 }
 
 // PTZ: gedrückt halten = bewegen, loslassen = Stopp
@@ -206,6 +229,33 @@ $("save").addEventListener("click", async () => {
   editing = false; await api("/api/settings", body);
 });
 
+// Kamerabild: jede Anfrage wartet serverseitig auf das nächste neue Bild (?after=seq),
+// dann sofort die nächste Anfrage. Keine feste Pause, keine Warteschlange, robust gegen Abbrüche.
+let lastImg = 0, seq = 0;
+async function loadFrame() {
+  try {
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 4000);
+    const r = await fetch("/frame.jpg?after=" + seq, { cache: "no-store", signal: ctl.signal });
+    clearTimeout(to);
+    if (r.ok) {
+      seq = +(r.headers.get("X-Seq") || 0);
+      const bmp = await createImageBitmap(await r.blob());
+      const img = $("cam");
+      if (!img._ctx) {  // Bild als Canvas zeichnen: schneller als <img> mit Blob-URLs
+        const cv = document.createElement("canvas"); cv.id = "cam"; cv.style.cssText = img.style.cssText;
+        cv.className = img.className; img.replaceWith(cv); cv._ctx = cv.getContext("2d");
+      }
+      const cv = $("cam");
+      if (cv.width !== bmp.width) { cv.width = bmp.width; cv.height = bmp.height; }
+      cv._ctx.drawImage(bmp, 0, 0); bmp.close();
+      lastImg = Date.now();
+    } else { await new Promise(res => setTimeout(res, 300)); }
+  } catch (e) { seq = 0; await new Promise(res => setTimeout(res, 300)); }
+  $("stale").style.display = Date.now() - lastImg > 3000 ? "block" : "none";
+  loadFrame();
+}
+
+loadFrame();
 poll();
 </script>
 </body>
