@@ -372,6 +372,19 @@ document.querySelectorAll(".ptz button[data-pan],.ptz button[data-tilt],.ptz but
 });
 $("stop").addEventListener("click", () => { moving = true; stop(); });
 window.addEventListener("blur", stop);
+// Pfeiltasten: ↑/↓ neigen, ←/→ schwenken, solange gedrückt (nicht beim Tippen in Eingabefeldern)
+const KEYS = { ArrowUp: '[data-tilt="1"]', ArrowDown: '[data-tilt="-1"]', ArrowLeft: '[data-pan="-1"]', ArrowRight: '[data-pan="1"]' };
+let keyHeld = null;
+document.addEventListener("keydown", e => {
+  const sel = KEYS[e.key];
+  if (!sel || /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)) return;
+  e.preventDefault();  // Seite nicht scrollen
+  if (e.repeat || keyHeld) return;
+  keyHeld = e.key;
+  move(document.querySelector(".ptz button" + sel));
+});
+document.addEventListener("keyup", e => { if (e.key === keyHeld) { keyHeld = null; stop(); } });
+window.addEventListener("blur", () => { keyHeld = null; });
 
 for (const k of [...SETTINGS, "invert_pan"]) {
   $(k).addEventListener("focus", () => editing = true);
