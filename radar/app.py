@@ -14,6 +14,8 @@ from .geometry import CLASS_INFO, TYPICAL_HEIGHT_M, locate
 from .gstcam import GstCamera
 from .follow import Follow
 from .goto import Goto
+from .panorama import Panorama
+from .imu import Imu
 from .heading import HeadingState
 from .imtrack import ImageTracker
 from .onvif import Onvif, creds_from_rtsp
@@ -32,6 +34,8 @@ class Radar:
         self.heading = HeadingState()
         self.lock = threading.Lock()
         self.cam = GstCamera(self.cam_cfg, test=test)
+        self.panorama = Panorama(cfg.get("panorama"))  # 360°-Streifen aus den GMSL-Kameras
+        self.imu = Imu(cfg.get("imu"))  # Lage und Neigung (SBG Ellipse-D)
         self.result = {"objects": [], "t": 0.0, "infer_ms": None, "img": [0, 0], "seq": 0}
         self.det_fps = 0.0
         self.error = None
@@ -155,6 +159,8 @@ class Radar:
 
     def start(self):
         threading.Thread(target=self.cam.run_forever, daemon=True).start()
+        threading.Thread(target=self.panorama.run_forever, daemon=True).start()
+        threading.Thread(target=self.imu.run, daemon=True).start()
         threading.Thread(target=self.detect_loop, daemon=True).start()
         if self.vo:
             threading.Thread(target=self.vo.run, daemon=True).start()
@@ -186,6 +192,8 @@ class Radar:
                 "vo": self.vo.info() if self.vo else None,
                 "lens": self.lens,
                 "goto": self.goto.info(),
+                "panorama": self.panorama.info(),
+                "imu": self.imu.info(),
                 "follow": self.follow.info(),
                 "raw": {"seq": res["seq"], "t_frame": res.get("t_frame"), "cam": res.get("cam"),
                         "dets": res.get("raw", [])}}
@@ -267,6 +275,16 @@ def create_app(radar):
         """Liefert das nächste Vorschaubild, das neuer als ?after=<seq> ist (wartet bis 2 s)."""
         after = request.args.get("after", default=0, type=int)
         seq, jpg = radar.cam.wait_jpeg(after, timeout=2.0)
+        if not jpg:
+            return Response(status=503)
+        return Response(jpg, mimetype="image/jpeg",
+                        headers={"Cache-Control": "no-store", "X-Seq": str(seq)})
+
+    @app.route("/panorama.jpg")
+    def panorama():
+        """Nächster Panoramastreifen, neuer als ?after=<seq> (wartet bis 2 s)."""
+        after = request.args.get("after", default=0, type=int)
+        seq, jpg = radar.panorama.wait_jpeg(after, timeout=2.0)
         if not jpg:
             return Response(status=503)
         return Response(jpg, mimetype="image/jpeg",
