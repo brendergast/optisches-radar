@@ -751,6 +751,9 @@ function updatePanoInfo() {
            (a.spread_deg != null ? ` (Streuung ±${a.spread_deg.toFixed(1)}°)` : "");
   if (a.last && a.last.ok === false && a.last.error) t += ` · ${a.last.error}`;
   if (a.busy) t += " · misst gerade …";
+  if (a.fix && a.fix.err_deg != null) {
+    t += ` · Kurs am Panorama geprüft vor ${ago(a.fix.age_s)}: ${a.fix.applied ? (a.fix.err_deg >= 0 ? "+" : "") + a.fix.err_deg.toFixed(1) + "° nachgeführt" : "passt"}`;
+  }
   el.textContent = t + " · Doppelklick: Reolink dorthin · Strg+Klick: Mitte der Reolink hier";
 }
 setInterval(updatePanoInfo, 1000);

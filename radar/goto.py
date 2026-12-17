@@ -14,7 +14,7 @@ from .heading import pan_rate
 TOL_DEG = 1.0          # Zielfenster
 STOP_LEAD_S = 0.25     # so viel früher anhalten (Nachlauf der Kamera)
 SETTLE_S = 1.2         # im Stand warten, bis die Bildmessung nachgerichtet hat
-MAX_TRIES = 4
+MAX_TRIES = 5
 TIMEOUT_S = 40.0
 REISSUE_S = 3.5        # Schwenkbefehl hält nur 5 s
 # (Restweg ab °, Tempo): bis 0,15 bleibt das Bild scharf genug für die Bildmessung
@@ -42,6 +42,7 @@ class Goto:
         self.result = None
         self._gen = 0
         self._lock = threading.Lock()
+        self.k = 1.0  # tatsächliche / geschätzte Fahrstrecke, aus Panorama-Nachführungen gelernt
 
     def start(self, bearing):
         with self._lock:
@@ -59,7 +60,7 @@ class Goto:
             self._halt()
 
     def info(self):
-        return {"target": self.target, "result": self.result}
+        return {"target": self.target, "result": self.result, "k": round(self.k, 3)}
 
     def _halt(self):
         r = self.radar
@@ -76,18 +77,18 @@ class Goto:
         time.sleep(dur)
         r.ptz_stop()
 
-    def _drive(self, gen, t_end):
-        """Eine Fahrt Richtung Ziel; endet vor dem Ziel (Nachlauf eingerechnet)."""
+    def _drive(self, gen, t_end, aim):
+        """Eine Fahrt Richtung aim; endet vor dem Ziel (Nachlauf eingerechnet)."""
         r = self.radar
         s = r.heading.current()
-        d = wrap(self.target - s["heading_deg"])
+        d = wrap(aim - s["heading_deg"])
         if abs(d) <= PULSE_BELOW_DEG:
             self._pulse(d, s)
             return
         cur_v, last_cmd = None, 0.0
         while gen == self._gen and time.time() < t_end:
             s = r.heading.current()
-            d = wrap(self.target - s["heading_deg"])
+            d = wrap(aim - s["heading_deg"])
             v = stage_speed(abs(d))
             rate = pan_rate(s, v)
             if abs(d) <= TOL_DEG / 2 + rate * STOP_LEAD_S or (cur_v and (d > 0) != (cur_dir > 0)):
@@ -110,8 +111,19 @@ class Goto:
             for _ in range(MAX_TRIES):
                 if gen != self._gen:
                     return
-                self._drive(gen, t0 + TIMEOUT_S)
+                hb = r.heading.current()["heading_deg"]
+                # gelernter Fahrfaktor: so weit zielen, dass die Kamera tatsächlich am Ziel ankommt
+                aim = hb + wrap(self.target - hb) / self.k
+                self._drive(gen, t0 + TIMEOUT_S, aim)
                 time.sleep(SETTLE_S)  # Bildmessung richtet im Stand an Referenzbildern nach
+                if r.aligner and gen == self._gen:  # Blickrichtung am 360°-Panorama prüfen und nachführen
+                    hd = r.heading.current()["heading_deg"]
+                    if r.aligner.correct_now(allow_goto=True) is not None:
+                        believed = wrap(hd - hb)
+                        actual = wrap(r.heading.current()["heading_deg"] - hb)
+                        if abs(believed) > 3 and (believed > 0) == (actual > 0):
+                            k = max(0.6, min(2.0, actual / believed))
+                            self.k = max(0.6, min(2.0, 0.6 * self.k + 0.4 * k))
                 d = wrap(self.target - r.heading.current()["heading_deg"])
                 if abs(d) <= TOL_DEG or gen != self._gen:
                     self.result = {"ok": True, "error_deg": round(d, 2), "s": round(time.time() - t0, 1)}

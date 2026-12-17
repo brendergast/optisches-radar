@@ -350,6 +350,10 @@ def create_app(radar):
             radar.aligner.restart()
         return jsonify(ok=True, align=radar.aligner.info())
 
+    @app.route("/api/pano_align/fixes")
+    def pano_align_fixes():
+        return jsonify(radar.aligner.fix_hist if radar.aligner else [])
+
     @app.route("/api/goto", methods=["POST"])
     def goto():
         """Kamera auf eine Blickrichtung fahren (Doppelklick im Radar); beendet einen laufenden Scan."""

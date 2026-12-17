@@ -24,6 +24,11 @@ from .config import ROOT
 ALIGN_FILE = ROOT / "output" / "gmsl_align.json"
 MIN_VOTES = 10     # Stimmen im besten Fächer
 MIN_RATIO = 1.6    # gegenüber dem zweitbesten Fächer (mehr als 10° entfernt)
+FIX_VOTES, FIX_RATIO = 15, 2.0  # strenger für die Kursnachführung im Stand
+FIX_MIN_DEG = 0.5               # kleinere Abweichungen nicht korrigieren
+FIX_CONFIRM_DEG, FIX_AGREE_DEG = 2.0, 1.5  # ab 2° eine zweite Messung, die auf 1,5° übereinstimmen muss
+FIX_BIG_DEG, FIX_BIG_VOTES, FIX_BIG_RATIO = 5.0, 30, 4.0  # größere Korrekturen nur bei klarer Mehrheit
+FIX_EVERY_S = 4.0
 _CLAHE = cv2.createCLAHE(2.0, (8, 8))
 
 
@@ -126,6 +131,10 @@ class Aligner:
         self.meas = d.get("measurements", [])
         self.ref_sig = d.get("ref_sig")
         self.t_meas = d.get("t", 0)
+        self.fix = None            # letzte Kursnachführung im Stand
+        self.fix_hist = []         # die letzten Nachführungen (zur Kontrolle)
+        self.fix_lock = threading.Lock()
+        self._feat = None          # (Zeit, Merkmale, Breite, yaw0) des Panoramas, kurz zwischengespeichert
 
     def _save(self):
         ALIGN_FILE.parent.mkdir(exist_ok=True)
@@ -141,7 +150,8 @@ class Aligner:
             return {"offset_deg": None if self.offset is None else round(self.offset, 2),
                     "mirror": self.mirror, "manual": self.manual, "count": len(offs), "images": len(self.meas),
                     "spread_deg": None if spread is None else round(spread, 2),
-                    "busy": self.busy, "last": self.last}
+                    "busy": self.busy, "last": self.last,
+                    "fix": None if not self.fix else dict(self.fix, age_s=round(time.time() - self.fix["t"], 1))}
 
     def bearing_fn(self):
         """Umrechnung Panorama-Azimut -> Radar-Peilung (None, solange nicht ausgerichtet)."""
@@ -213,7 +223,115 @@ class Aligner:
             self._save()
         return off
 
+    # --- Kursnachführung im Stand -------------------------------------------
+    def local_offset(self, pano_az):
+        """Versatz der Referenzbilder in dieser Richtung (±25°), sonst der Gesamtwert.
+        Nahe Gegenstände verschieben sich je nach Richtung (Parallaxe); so bleibt das richtungstreu."""
+        with self.lock:
+            off, mir, meas = self.offset, self.mirror, list(self.meas)
+        if off is None:
+            return None
+        near = []
+        for m in meas:
+            if not m.get("ok") or m.get("mirror") != mir:
+                continue
+            p = (m["offset_deg"] - m["heading"]) if mir else (m["heading"] - m["offset_deg"])
+            if abs(wrap180(p - pano_az)) <= 25:
+                near.append(m["offset_deg"])
+        if len(near) >= 2:
+            loc = circ_median(near)
+            if abs(wrap180(loc - off)) < 10:  # Ausreißer der Referenzmessung nicht übernehmen
+                return loc
+        return off
+
+    def _still(self, allow_goto=False):
+        r = self.radar
+        s = r.heading.current()
+        busy = s["moving"] or r.scanner.running or r.follow.active or (r.goto.target is not None and not allow_goto)
+        return not busy, s
+
+    def _pano_feat(self):
+        r = self.radar
+        p = r.panorama.info()
+        if not p.get("stitched") or not r.panorama.jpeg:
+            return None
+        c = self._feat
+        if c is None or time.time() - c[0] > 20:
+            _, pj = r.panorama.wait_jpeg(-1, 0)
+            pano = cv2.imdecode(np.frombuffer(pj, np.uint8), cv2.IMREAD_COLOR)
+            c = self._feat = (time.time(), pano_features(pano), pano.shape[1], p["yaw0_deg"])
+        return c
+
+    def correct_now(self, allow_goto=False):
+        """Kurs der stehenden Reolink am Panorama messen und nachführen. Gibt die Korrektur (Grad) oder None."""
+        r = self.radar
+        if self.offset is None or self.mirror is None or not r.cam.jpeg:
+            return None
+        if not self.fix_lock.acquire(blocking=False):
+            return None
+        try:
+            still, s0 = self._still(allow_goto)
+            if not still:
+                return None
+            c = self._pano_feat()
+            if c is None:
+                return None
+            _, feat, W, yaw0 = c
+            h = s0["heading_deg"]
+            errs, votes, ratio = [], [], []
+            for _ in range(2):
+                seq0 = r.cam.jpeg_seq
+                seq, rj = r.cam.wait_jpeg(seq0, 1.0)  # ein Bild, das sicher nach dem Anhalten entstand
+                if seq == seq0 or not rj:
+                    return None
+                reo = cv2.imdecode(np.frombuffer(rj, np.uint8), cv2.IMREAD_COLOR)
+                res = measure(feat, W, yaw0, r.panorama.cfg["el_range"][1], reo, h, s0["focal_rel"],
+                              s0["distortion_k"], (self.mirror,))
+                if not res or res["votes"] < FIX_VOTES or res["ratio"] < FIX_RATIO:
+                    return None
+                pano_az = ((res["offset_deg"] - h) if self.mirror else (h - res["offset_deg"])) % 360
+                e = wrap180(self.local_offset(pano_az) - res["offset_deg"])
+                errs.append(-e if self.mirror else e)
+                votes.append(res["votes"])
+                ratio.append(res["ratio"])
+                if abs(errs[0]) < FIX_CONFIRM_DEG:
+                    break  # kleine Korrektur: eine Messung genügt
+            if len(errs) == 2 and abs(wrap180(errs[0] - errs[1])) > FIX_AGREE_DEG:
+                self.fix = {"t": time.time(), "err_deg": None, "unsure": [round(e, 1) for e in errs],
+                            "heading": round(h, 1), "applied": False}
+                self.fix_hist = (self.fix_hist + [self.fix])[-20:]
+                return None  # Messungen widersprechen sich (z. B. sich wiederholendes Muster)
+            err = float(np.mean(errs))
+            res = {"votes": min(votes), "ratio": min(ratio)}
+            still2, s1 = self._still(allow_goto)
+            if not still2 or abs(wrap180(s1["heading_deg"] - h)) > 0.3:
+                return None
+            if abs(err) > FIX_BIG_DEG and (res["votes"] < FIX_BIG_VOTES or res["ratio"] < FIX_BIG_RATIO):
+                return None
+            self.fix = {"t": time.time(), "err_deg": round(err, 2), "votes": res["votes"],
+                        "ratio": res["ratio"], "heading": round(h, 1), "applied": abs(err) >= FIX_MIN_DEG}
+            self.fix_hist = (self.fix_hist + [self.fix])[-20:]
+            if abs(err) >= FIX_MIN_DEG:
+                r.heading.rotate(err)
+            return err
+        finally:
+            self.fix_lock.release()
+
+    def fix_loop(self):
+        """Im Stand regelmäßig nachführen (auch nach Pfeiltasten, Scan-Stopp, Folgen-Ende)."""
+        time.sleep(40)
+        while True:
+            try:
+                if self._still()[0]:
+                    time.sleep(2.0)  # erst etwas stehen lassen
+                    if self._still()[0]:
+                        self.correct_now()
+            except Exception as e:  # noqa: BLE001
+                self.fix = {"t": time.time(), "error": str(e)}
+            time.sleep(FIX_EVERY_S)
+
     def run(self):
+        threading.Thread(target=self.fix_loop, daemon=True).start()
         time.sleep(30)  # Kameras und Panorama hochfahren lassen
         while True:
             r = self.radar

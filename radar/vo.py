@@ -381,6 +381,9 @@ class VisualHeading:
             st = self.heading.current()
             pan, zoom = self.heading.move_info()
             if self.scan is not None:  # Scan: Richtung aus der Zeit, Nachrichten an Referenzbildern
+                # Kamera dreht: die nach dem Anhalten noch eintreffenden (verzögerten) Bilder zeigen echte
+                # Drehung und müssen noch mitgezählt werden, nicht als "bewegte Objekte" verworfen
+                self._last_pan = now
                 f = self._features(jpg, st)
                 with self.lock:
                     if self.scan is None:
