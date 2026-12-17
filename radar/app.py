@@ -15,6 +15,7 @@ from .gstcam import GstCamera
 from .follow import Follow
 from .goto import Goto
 from .panorama import Panorama
+from .pano_align import Aligner
 from .imu import Imu
 from .heading import HeadingState
 from .imtrack import ImageTracker
@@ -50,6 +51,7 @@ class Radar:
         self.scanner = Scanner(self)
         self.goto = Goto(self)
         self.follow = Follow(self)
+        self.aligner = None if test else Aligner(self)  # Panorama <-> Reolink-Peilung
         self.onvif = self.ptz_url = self.reolink = None
         self.lens = None  # letzte Zoom-/Fokusstellung der Kamera
         if not test:
@@ -161,6 +163,8 @@ class Radar:
         threading.Thread(target=self.cam.run_forever, daemon=True).start()
         threading.Thread(target=self.panorama.run_forever, daemon=True).start()
         threading.Thread(target=self.imu.run, daemon=True).start()
+        if self.aligner:
+            threading.Thread(target=self.aligner.run, daemon=True).start()
         threading.Thread(target=self.detect_loop, daemon=True).start()
         if self.vo:
             threading.Thread(target=self.vo.run, daemon=True).start()
@@ -193,6 +197,7 @@ class Radar:
                 "lens": self.lens,
                 "goto": self.goto.info(),
                 "panorama": self.panorama.info(),
+                "pano_align": self.aligner.info() if self.aligner else None,
                 "imu": self.imu.info(),
                 "follow": self.follow.info(),
                 "raw": {"seq": res["seq"], "t_frame": res.get("t_frame"), "cam": res.get("cam"),
@@ -309,6 +314,18 @@ def create_app(radar):
         except Exception as e:  # noqa: BLE001
             return jsonify(ok=False, error=str(e)), 500
         return jsonify(ok=True)
+
+    @app.route("/api/pano_align", methods=["POST"])
+    def pano_align():
+        """Panorama ausrichten: {"action": "manual", "pano_az": Grad} (Strg+Klick) oder {"action": "auto"}."""
+        if not radar.aligner:
+            return jsonify(ok=False, error="nicht verfügbar"), 500
+        d = request.get_json(force=True)
+        if d.get("action") == "manual":
+            radar.aligner.set_manual(float(d["pano_az"]))
+        else:
+            radar.aligner.restart()
+        return jsonify(ok=True, align=radar.aligner.info())
 
     @app.route("/api/goto", methods=["POST"])
     def goto():

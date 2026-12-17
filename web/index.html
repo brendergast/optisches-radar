@@ -16,7 +16,9 @@
   .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px; }
   .panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--dim); margin:0 0 8px; }
   #pano_wrap { position:relative; margin-bottom:6px; }
-  #pano { width:100%; height:auto; display:block; border-radius:4px; background:#000; }
+  #pano { width:100%; height:auto; display:block; border-radius:4px; background:#000; cursor:crosshair; }
+  #pano_info { font-size:11px; color:var(--dim); margin-top:3px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  #pano_info button { font-size:11px; padding:1px 8px; }
   #pano_labels { position:absolute; inset:0; pointer-events:none; }
   #pano_labels span { position:absolute; top:2px; transform:translateX(-50%); font-size:11px; color:#ffd866;
                       text-shadow:0 0 3px #000; }
@@ -88,8 +90,11 @@
   <section class="panel">
     <h2>Kontrollbild</h2>
     <div id="pano_wrap" style="display:none">
-      <canvas id="pano" width="2560" height="356" title="360°-Panorama der GMSL-Kameras"></canvas>
+      <canvas id="pano" width="2560" height="356"
+              title="360°-Panorama der GMSL-Kameras&#10;Doppelklick: Reolink dorthin drehen&#10;Strg+Klick: hier ist die Mitte des Reolink-Bildes (Ausrichtung von Hand)"></canvas>
       <div id="pano_labels"></div>
+      <div id="pano_info"><span id="pano_align_txt"></span>
+        <button id="pano_realign" title="Handwert verwerfen und Versatz neu aus Bildvergleichen bestimmen">Neu ausrichten</button></div>
     </div>
     <div style="position:relative">
       <img id="cam" alt="Kamerabild">
@@ -623,11 +628,99 @@ async function loadPano() {
       const bmp = await createImageBitmap(await r.blob());
       const cv = $("pano");
       if (cv.width !== bmp.width || cv.height !== bmp.height) { cv.width = bmp.width; cv.height = bmp.height; }
-      cv.getContext("2d").drawImage(bmp, 0, 0); bmp.close();
+      const ctx = cv.getContext("2d");
+      ctx.drawImage(bmp, 0, 0); bmp.close();
+      drawPanoOverlay(ctx, cv.width, cv.height);
     } else { await new Promise(res => setTimeout(res, 500)); }
   } catch (e) { panoSeq = 0; await new Promise(res => setTimeout(res, 500)); }
   loadPano();
 }
+
+// Umrechnung Panorama <-> Radar-Peilung (Versatz und Spiegelung aus radar/pano_align.py)
+function panoAlign() {
+  const a = state && state.pano_align, p = state && state.panorama;
+  return a && a.offset_deg != null && p && p.stitched && p.yaw0_deg != null ? { a, y0: p.yaw0_deg } : null;
+}
+function bearingToFrac(b, al) {
+  const az = al.a.mirror ? al.a.offset_deg - b : b - al.a.offset_deg;
+  return ((((az - al.y0) % 360) + 360) % 360) / 360;
+}
+function fracToPanoAz(f, al) { return ((al.y0 + f * 360) % 360 + 360) % 360; }
+function panoAzToBearing(az, al) {
+  return (((al.a.mirror ? al.a.offset_deg - az : az + al.a.offset_deg) % 360) + 360) % 360;
+}
+let panoMarks = [];  // [{x (Bruchteil), tid, bearing}] für Doppelklick auf eine Markierung
+function drawPanoOverlay(ctx, W, H) {
+  panoMarks = [];
+  const al = panoAlign();
+  if (!al) return;
+  const s = state.settings;
+  // Sehfeld der Reolink: Band über die ganze Höhe (Neigung ist nicht bekannt), Mitte gestrichelt
+  const c = bearingToFrac(s.heading_deg, al) * W, half = s.hfov_deg / 2 / 360 * W;
+  for (const sh of [-W, 0, W]) {
+    const x0 = c - half + sh, x1 = c + half + sh;
+    if (x1 < 0 || x0 > W) continue;
+    ctx.fillStyle = "rgba(88,166,255,0.10)"; ctx.fillRect(x0, 0, x1 - x0, H);
+    ctx.strokeStyle = "rgba(88,166,255,0.9)"; ctx.lineWidth = 3; ctx.setLineDash([]);
+    ctx.strokeRect(x0 + 1.5, 1.5, x1 - x0 - 3, H - 3);
+    ctx.setLineDash([10, 8]); ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(c + sh, 0); ctx.lineTo(c + sh, H); ctx.stroke(); ctx.setLineDash([]);
+  }
+  // Ziel einer laufenden Zielfahrt
+  if (state.goto && state.goto.target != null) {
+    const x = bearingToFrac(state.goto.target, al) * W;
+    ctx.strokeStyle = "#58a6ff"; ctx.lineWidth = 2; ctx.setLineDash([4, 6]);
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); ctx.setLineDash([]);
+  }
+  // Gefundene Objekte: Peilung als Linie, Beschriftung unten
+  const COLP = { aktiv: "#ffd33d", verloren: "#f0883e", inaktiv: "#6e7681" };
+  ctx.font = "bold 22px system-ui, sans-serif"; ctx.textBaseline = "bottom";
+  for (const t of state.tracks || []) {
+    if (t.bearing_deg == null) continue;
+    const f = bearingToFrac(t.bearing_deg, al), x = f * W, col = COLP[t.status] || "#fff";
+    panoMarks.push({ x: f, tid: t.tid, bearing: t.bearing_deg });
+    ctx.strokeStyle = col; ctx.lineWidth = t.status === "aktiv" ? 3 : 2;
+    ctx.setLineDash(t.status === "aktiv" ? [] : [6, 6]);
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H - 34); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(x - 10, 2); ctx.lineTo(x + 10, 2); ctx.lineTo(x, 20); ctx.fill();
+    const txt = `${t.tid} ${t.name}` + (t.distance_m != null ? ` ${t.distance_m.toFixed(1)} m` : "");
+    const w = ctx.measureText(txt).width + 12, bx = Math.min(Math.max(x - w / 2, 0), W - w);
+    ctx.fillStyle = "rgba(0,0,0,0.65)"; ctx.fillRect(bx, H - 32, w, 28);
+    ctx.fillStyle = col; ctx.fillText(txt, bx + 6, H - 7);
+  }
+}
+function panoFrac(ev) {
+  const r = $("pano").getBoundingClientRect();
+  return Math.min(Math.max((ev.clientX - r.left) / r.width, 0), 1);
+}
+$("pano").addEventListener("dblclick", ev => {
+  ev.preventDefault();
+  const al = panoAlign();
+  if (!al) { alert("Panorama ist noch nicht zur Reolink ausgerichtet."); return; }
+  const f = panoFrac(ev), wpx = $("pano").getBoundingClientRect().width;
+  const hit = panoMarks.find(m => Math.abs(m.x - f) * wpx < 10);  // Doppelklick auf ein Objekt: genau dessen Peilung
+  api("/api/goto", { bearing_deg: hit ? hit.bearing : panoAzToBearing(fracToPanoAz(f, al), al) });
+});
+$("pano").addEventListener("click", ev => {
+  if (!(ev.ctrlKey || ev.metaKey)) return;
+  const p = state && state.panorama;
+  if (!p || p.yaw0_deg == null) return;
+  api("/api/pano_align", { action: "manual", pano_az: (p.yaw0_deg + panoFrac(ev) * 360) % 360 });
+});
+$("pano_realign").addEventListener("click", () => api("/api/pano_align", { action: "auto" }));
+function updatePanoInfo() {
+  const a = state && state.pano_align, el = $("pano_align_txt");
+  if (!a) { el.textContent = ""; return; }
+  let t;
+  if (a.offset_deg == null) t = "Ausrichtung zur Reolink: noch keine – wird aus Bildvergleichen bestimmt (Kamera stillhalten)";
+  else if (a.manual) t = `Ausrichtung zur Reolink: ${a.offset_deg.toFixed(1)}° (von Hand)`;
+  else t = `Ausrichtung zur Reolink: ${a.offset_deg.toFixed(1)}° aus ${a.count} Messung${a.count === 1 ? "" : "en"}` +
+           (a.spread_deg != null ? ` (Streuung ±${a.spread_deg.toFixed(1)}°)` : "") +
+           (a.count < 6 ? " – misst weiter in anderen Richtungen" : "");
+  if (a.busy) t += " · misst gerade …";
+  el.textContent = t + " · Doppelklick: Reolink dorthin · Strg+Klick: Mitte der Reolink hier";
+}
+setInterval(updatePanoInfo, 1000);
 
 loadFrame();
 loadPano();
