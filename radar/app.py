@@ -16,6 +16,7 @@ from .follow import Follow
 from .goto import Goto
 from .panorama import Panorama
 from .pano_align import Aligner
+from .pano_detect import PanoDetector
 from .imu import Imu
 from .heading import HeadingState
 from .imtrack import ImageTracker
@@ -52,6 +53,8 @@ class Radar:
         self.goto = Goto(self)
         self.follow = Follow(self)
         self.aligner = None if test else Aligner(self)  # Panorama <-> Reolink-Peilung
+        self.det_lock = threading.Lock()  # ein Detektor für Reolink und Panorama
+        self.pano_det = PanoDetector(self) if engine and not test else None
         self.onvif = self.ptz_url = self.reolink = None
         self.lens = None  # letzte Zoom-/Fokusstellung der Kamera
         if not test:
@@ -75,7 +78,7 @@ class Radar:
                 continue
             st = self.heading.current()
             ts = time.time()
-            dets = self.detector.detect(frame, classes=st["classes"])
+            dets = self.detect_locked(frame, st["classes"])
             ms = (time.time() - ts) * 1000
             h, w = frame.shape[:2]
             raw = [locate(d, w, h, st) for d in dets]
@@ -102,6 +105,10 @@ class Radar:
             if time.time() - t0 >= 2:
                 self.det_fps = n / (time.time() - t0)
                 n, t0 = 0, time.time()
+
+    def detect_locked(self, img, classes):
+        with self.det_lock:
+            return self.detector.detect(img, classes=classes)
 
     THUMB_H = 360        # Höhe der Vorschaubilder in Pixeln (in der Tabelle klein, beim Überfahren groß)
     THUMB_EVERY_S = 1.0     # Vorschaubild höchstens so oft erneuern
@@ -160,11 +167,18 @@ class Radar:
         return o
 
     def start(self):
+        if self.ptz_url:  # Bewegung aus einem früheren Lauf (Stopp nie angekommen) anhalten
+            try:
+                self.onvif.stop(self.ptz_url, "000")
+            except Exception as e:  # noqa: BLE001
+                print("PTZ-Stopp beim Start fehlgeschlagen:", e)
         threading.Thread(target=self.cam.run_forever, daemon=True).start()
         threading.Thread(target=self.panorama.run_forever, daemon=True).start()
         threading.Thread(target=self.imu.run, daemon=True).start()
         if self.aligner:
             threading.Thread(target=self.aligner.run, daemon=True).start()
+        if self.pano_det:
+            threading.Thread(target=self.pano_det.run, daemon=True).start()
         threading.Thread(target=self.detect_loop, daemon=True).start()
         if self.vo:
             threading.Thread(target=self.vo.run, daemon=True).start()
@@ -181,6 +195,14 @@ class Radar:
             for t in tracks:
                 th = self.thumbs.get(t["tid"])
                 t["thumb_v"] = int(th[1] * 1000) if th else None
+        pano_objs = []
+        if self.pano_det:  # Panorama-Funde, mit der Objektliste abgeglichen
+            pano_objs = self.pano_det.snapshot(tracks, self.aligner.bearing_fn() if self.aligner else None)
+            seen = {p["tid"]: p for p in pano_objs if p["tid"] is not None}
+            for t in tracks:
+                p = seen.get(t["tid"])
+                t["pano"] = None if p is None else {"pid": p["pid"], "diff_deg": p["diff_deg"],
+                                                    "distance_m": p["distance_m"], "current": p["current"]}
         age = time.time() - self.cam.jpeg_t if self.cam.jpeg_t else None
         objs = [{k: o.get(k) for k in ("id", "name", "cls", "score", "distance_m", "bearing_deg",
                                        "offset_deg", "x_m", "y_m", "truncated", "edge", "ignored", "box",
@@ -198,6 +220,7 @@ class Radar:
                 "goto": self.goto.info(),
                 "panorama": self.panorama.info(),
                 "pano_align": self.aligner.info() if self.aligner else None,
+                "pano_objects": pano_objs, "pano_detect": self.pano_det.info() if self.pano_det else None,
                 "imu": self.imu.info(),
                 "follow": self.follow.info(),
                 "raw": {"seq": res["seq"], "t_frame": res.get("t_frame"), "cam": res.get("cam"),

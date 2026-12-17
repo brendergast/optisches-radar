@@ -4,12 +4,12 @@ Peilung (Radar) = Panorama-Azimut + offset_deg; bei gespiegeltem Reolink-Bild (m
 Peilung = offset_deg - Panorama-Azimut. Die D4K23 liefert hier ein seitenverkehrtes Bild
 (Schrift im Panorama lesbar, im Reolink-Bild nicht), damit laufen die beiden Winkel gegenläufig.
 
-Messung: ein Reolink-Bild bei stehender Kamera wird in dieselbe Zylinderprojektion wie das
-Panorama umgerechnet (Randkorrektur wie radar/geometry.py), AKAZE-Merkmale beider Bilder werden
-verglichen und jede Zuordnung stimmt für einen Versatz ab (1°-Fächer, ±2° geglättet). Gilt nur
-bei deutlicher Mehrheit. Reolink und GMSL-Halter stehen nicht am selben Punkt: nahe Gegenstände
-verschieben sich je nach Kamera (Parallaxe, im Raum bis ~10°), daher Median vieler Messungen
-in verschiedenen Richtungen. Strg+Klick im Panorama setzt den Versatz von Hand.
+Messung: die Referenzbilder des Scans (bekannte Blickrichtung) werden in dieselbe Zylinder-
+projektion wie das Panorama umgerechnet (Randkorrektur wie radar/geometry.py), AKAZE-Merkmale
+beider Bilder verglichen, und jede Zuordnung stimmt für einen Versatz ab (1°-Fächer, ±2°
+geglättet); ein Bild zählt nur bei deutlicher Mehrheit. Versatz = Median über alle sicheren
+Bilder rundherum (Parallaxe naher Gegenstände mittelt sich so heraus).
+Strg+Klick im Panorama setzt den Versatz von Hand.
 """
 import json
 import math
@@ -24,7 +24,6 @@ from .config import ROOT
 ALIGN_FILE = ROOT / "output" / "gmsl_align.json"
 MIN_VOTES = 10     # Stimmen im besten Fächer
 MIN_RATIO = 1.6    # gegenüber dem zweitbesten Fächer (mehr als 10° entfernt)
-KEEP = 15          # so viele Messungen gehen in den Median ein
 _CLAHE = cv2.createCLAHE(2.0, (8, 8))
 
 
@@ -60,11 +59,15 @@ def _features(bgr, mask=None):
     return np.float32([p.pt for p in kp]).reshape(-1, 2), des
 
 
-def measure(pano_bgr, yaw0, el_top, reo_bgr, heading, focal_rel, k, mirrors=(True, False)):
-    """Eine Messung. Ergebnis: dict mit offset_deg, mirror, votes, ratio, el_deg (Bildmitte) oder None."""
-    W = pano_bgr.shape[1]
+def pano_features(pano_bgr):
+    return _features(pano_bgr)
+
+
+def measure(pano_feat, W, yaw0, el_top, reo_bgr, heading, focal_rel, k, mirrors=(True, False)):
+    """Eine Messung. pano_feat aus pano_features(), W = Panoramabreite.
+    Ergebnis: dict mit offset_deg, mirror, votes, ratio, el_deg (Bildmitte) oder None."""
     ppd = W / 360.0
-    ppos, pdes = _features(pano_bgr)
+    ppos, pdes = pano_feat
     if pdes is None:
         return None
     best = None
@@ -91,19 +94,26 @@ def measure(pano_bgr, yaw0, el_top, reo_bgr, heading, focal_rel, k, mirrors=(Tru
                "ratio": round(float(votes / max(second, 1)), 2),
                "el_deg": round(float(el_top - np.median(d[near, 1] + cyl.shape[0] / 2) / ppd), 2),
                "heading": round(heading % 360, 2), "t": time.time()}
-        if best is None or (res["ratio"], res["votes"]) > (best["ratio"], best["votes"]):
+        res["ok"] = res["votes"] >= MIN_VOTES and res["ratio"] >= MIN_RATIO
+        if best is None or (res["ok"], res["ratio"], res["votes"]) > (best["ok"], best["ratio"], best["votes"]):
             best = res
     return best
 
 
 class Aligner:
-    """Hält den Versatz aktuell: misst bei stehender Kamera, bis genug Messungen da sind."""
+    """Bestimmt den Versatz aus den Referenzbildern des Scans (radar/vo.py).
+
+    Deren Blickrichtungen sind über die Scan-Uhr und den Ringschluss abgesichert; der Kurs bei
+    stehender Kamera nach einer Zielfahrt ist dagegen oft um etliche Grad daneben und taugt
+    nicht als Bezug. Gemessen wird neu, sobald sich die Referenzbilder ändern (neuer Scan),
+    sonst alle 30 min und auf Knopfdruck. Strg+Klick setzt den Versatz von Hand.
+    """
 
     def __init__(self, radar):
         self.radar = radar
         self.lock = threading.Lock()
         self.busy = False
-        self.last = None   # letzte Messung (auch verworfene), für die Anzeige
+        self.last = None   # Zusammenfassung der letzten Messrunde
         self.wake = threading.Event()
         d = {}
         try:
@@ -114,90 +124,109 @@ class Aligner:
         self.offset = d.get("offset_deg")
         self.manual = d.get("manual", False)
         self.meas = d.get("measurements", [])
+        self.ref_sig = d.get("ref_sig")
+        self.t_meas = d.get("t", 0)
 
     def _save(self):
         ALIGN_FILE.parent.mkdir(exist_ok=True)
         ALIGN_FILE.write_text(json.dumps({"offset_deg": self.offset, "mirror": self.mirror, "manual": self.manual,
+                                          "ref_sig": self.ref_sig, "t": self.t_meas,
                                           "measurements": self.meas}, indent=1))
 
     def info(self):
         with self.lock:
-            offs = [m["offset_deg"] for m in self.meas if m["mirror"] == self.mirror]
+            offs = [m["offset_deg"] for m in self.meas if m["ok"] and m["mirror"] == self.mirror]
             spread = (float(np.std(wrap180(np.array(offs) - self.offset)))
                       if len(offs) > 1 and self.offset is not None else None)
             return {"offset_deg": None if self.offset is None else round(self.offset, 2),
-                    "mirror": self.mirror, "manual": self.manual, "count": len(self.meas),
+                    "mirror": self.mirror, "manual": self.manual, "count": len(offs), "images": len(self.meas),
                     "spread_deg": None if spread is None else round(spread, 2),
                     "busy": self.busy, "last": self.last}
+
+    def bearing_fn(self):
+        """Umrechnung Panorama-Azimut -> Radar-Peilung (None, solange nicht ausgerichtet)."""
+        with self.lock:
+            off, mir = self.offset, self.mirror
+        if off is None:
+            return None
+        return (lambda az: (off - az) % 360) if mir else (lambda az: (az + off) % 360)
 
     def set_manual(self, pano_az):
         """Strg+Klick: dieser Panoramapunkt ist die Mitte des Reolink-Bildes."""
         h = self.radar.heading.current()["heading_deg"]
         with self.lock:
-            mirror = True if self.mirror is None else self.mirror
+            mirror = False if self.mirror is None else self.mirror
             self.offset = ((h + pano_az) if mirror else (h - pano_az)) % 360
-            self.mirror, self.manual, self.meas = mirror, True, []
+            self.mirror, self.manual = mirror, True
             self._save()
 
     def restart(self):
-        """Automatisch neu ausrichten (verwirft Handwert und alte Messungen)."""
+        """Automatisch neu ausrichten (verwirft den Handwert)."""
         with self.lock:
-            self.manual, self.meas = False, []
+            self.manual, self.ref_sig = False, None
             self._save()
         self.wake.set()
 
-    def _still(self):
-        r = self.radar
-        s = r.heading.current()
-        return not (s["moving"] or r.scanner.running or r.goto.target is not None or r.follow.active), s
-
-    def measure_now(self):
+    def measure_refs(self):
         r = self.radar
         p = r.panorama.info()
-        still, s0 = self._still()
-        if not still or not p.get("stitched") or not r.panorama.jpeg or not r.cam.jpeg:
+        if not r.vo or not p.get("stitched") or not r.panorama.jpeg:
             return None
-        _, rj = r.cam.wait_jpeg(-1, 0)
+        refs = [(h, img) for _, h, img in r.vo.ref_images() if img]
+        if len(refs) < 4:
+            return None
+        sig = [round(h, 1) for h, _ in refs]
         _, pj = r.panorama.wait_jpeg(-1, 0)
-        time.sleep(1.0)
-        still2, s1 = self._still()
-        if not still2 or abs(wrap180(s1["heading_deg"] - s0["heading_deg"])) > 0.05:
-            return None
-        reo = cv2.imdecode(np.frombuffer(rj, np.uint8), cv2.IMREAD_COLOR)
         pano = cv2.imdecode(np.frombuffer(pj, np.uint8), cv2.IMREAD_COLOR)
+        feat = pano_features(pano)
         el_top = r.panorama.cfg["el_range"][1]
-        with self.lock:
-            mirrors = (self.mirror,) if self.mirror is not None and len(self.meas) >= 3 else (True, False)
-        res = measure(pano, p["yaw0_deg"], el_top, reo, s0["heading_deg"], s0["focal_rel"],
-                      s0["distortion_k"], mirrors)
-        if res is None:
+        from .heading import optics
+        fr, k, _ = optics(r.heading.current(), 0.0)  # Referenzbilder entstehen im Scan ohne Zoom
+        meas, mirrors = [], (True, False)
+        for i, (h, jpg) in enumerate(refs):
+            im = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+            im = cv2.resize(im, (1280, 720), interpolation=cv2.INTER_CUBIC)  # Vorschau 320x180
+            res = measure(feat, pano.shape[1], p["yaw0_deg"], el_top, im, h, fr, k, mirrors)
+            if res:
+                meas.append(res)
+            good = [m for m in meas if m["ok"]]
+            if len(mirrors) == 2 and len(good) >= 5:  # Spiegelung steht nach ein paar sicheren Bildern fest
+                mir = [m["mirror"] for m in good]
+                mirrors = (max(set(mir), key=mir.count),)
+        good = [m for m in meas if m["ok"]]
+        if len(good) < 3:
+            with self.lock:
+                self.last = {"ok": False, "error": f"nur {len(good)} von {len(refs)} Referenzbildern sicher erkannt",
+                             "t": time.time()}
             return None
-        res["ok"] = res["votes"] >= MIN_VOTES and res["ratio"] >= MIN_RATIO
+        mir = [m["mirror"] for m in good]
+        mirror = max(set(mir), key=mir.count)
+        offs = [m["offset_deg"] for m in good if m["mirror"] == mirror]
+        off = circ_median(offs)
+        dev = np.abs(wrap180(np.array(offs) - off))
+        off = circ_median(np.array(offs)[dev < 8]) if (dev < 8).sum() >= 3 else off  # Ausreißer weglassen
         with self.lock:
-            self.last = res
-            if res["ok"] and not self.manual:
-                same_dir = [m for m in self.meas if abs(wrap180(m["heading"] - res["heading"])) < 15]
-                for m in same_dir:  # je Richtung nur die neueste Messung (sonst zählt eine Stelle mehrfach)
-                    self.meas.remove(m)
-                self.meas = (self.meas + [res])[-KEEP:]
-                mir = [m["mirror"] for m in self.meas]
-                self.mirror = max(set(mir), key=mir.count)
-                self.offset = circ_median([m["offset_deg"] for m in self.meas if m["mirror"] == self.mirror])
-                self._save()
-        return res
+            self.meas, self.ref_sig, self.t_meas = meas, sig, time.time()
+            if not self.manual:
+                self.offset, self.mirror = off, mirror
+            self.last = {"ok": True, "t": time.time(), "used": len(offs), "images": len(refs)}
+            self._save()
+        return off
 
     def run(self):
         time.sleep(30)  # Kameras und Panorama hochfahren lassen
         while True:
-            with self.lock:
-                need = not self.manual and len(self.meas) < 6
-            if need or self.wake.is_set():
+            r = self.radar
+            sig = [round(h, 1) for _, h, img in r.vo.ref_images() if img] if r.vo else None
+            due = (self.wake.is_set() or (sig and sig != self.ref_sig and not (r.vo and r.vo.mapping))
+                   or (sig and time.time() - self.t_meas > 1800))
+            if due and not self.manual or self.wake.is_set():
                 self.wake.clear()
                 self.busy = True
                 try:
-                    self.measure_now()
+                    self.measure_refs()
                 except Exception as e:  # noqa: BLE001 – Messung darf den Dienst nicht beenden
                     self.last = {"ok": False, "error": str(e), "t": time.time()}
                 finally:
                     self.busy = False
-            self.wake.wait(20 if need else 300)  # neue Blickrichtung abwarten
+            self.wake.wait(30)

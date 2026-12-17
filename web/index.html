@@ -38,6 +38,9 @@
   #objs tr { cursor:pointer; user-select:none; }
   #objs tr.following td { background:rgba(88,166,255,.15); }
   #objs tr.following td:first-child { box-shadow:inset 3px 0 0 #58a6ff; }
+  .badge.b-pano { background:#1b4b5a; color:#7ee0ff; margin-left:4px; }
+  .badge.b-panoonly { background:#0e3a46; color:#7ee0ff; }
+  tr.panoonly td { color:#7ee0ff; }
   .badge.b-follow { background:#1f6feb; color:#fff; margin-top:3px; display:inline-block; }
   img.thumb { display:block; height:60px; max-width:100%; border-radius:4px; object-fit:contain; background:#000; }
   tr.inaktiv img.thumb, tr.verloren img.thumb { opacity:.55; }
@@ -94,7 +97,7 @@
               title="360°-Panorama der GMSL-Kameras&#10;Doppelklick: Reolink dorthin drehen&#10;Strg+Klick: hier ist die Mitte des Reolink-Bildes (Ausrichtung von Hand)"></canvas>
       <div id="pano_labels"></div>
       <div id="pano_info"><span id="pano_align_txt"></span>
-        <button id="pano_realign" title="Handwert verwerfen und Versatz neu aus Bildvergleichen bestimmen">Neu ausrichten</button></div>
+        <button id="pano_realign" title="Handwert verwerfen und Versatz neu aus den Referenzbildern bestimmen">Neu ausrichten</button></div>
     </div>
     <div style="position:relative">
       <img id="cam" alt="Kamerabild">
@@ -116,7 +119,7 @@
       <thead><tr><th>#</th><th>Bild</th><th>Objekt</th><th>Status</th><th class="num">Abstand</th><th class="num">Peilung</th><th>Letzter Kontakt</th></tr></thead>
       <tbody id="objs"><tr><td colspan="7" style="color:var(--dim)">keine</td></tr></tbody>
     </table>
-    <p class="hint" style="margin-top:6px">Doppelklick auf ein Objekt: Kamera fährt es an, verfolgt es und zoomt heran; erneuter Doppelklick: zurück zum Scan wie zuvor.<br>Nicht gesehen beim Überstreichen = verpasster Scan. Ab 3 verpassten Scans inaktiv, nach 5 verpassten Scans oder 5 min ohne Wiederfinden verworfen.</p>
+    <p class="hint" style="margin-top:6px">Doppelklick auf ein Objekt: Kamera fährt es an, verfolgt es und zoomt heran; erneuter Doppelklick: zurück zum Scan wie zuvor.<br>Nicht gesehen beim Überstreichen = verpasster Scan. Ab 3 verpassten Scans inaktiv, nach 5 verpassten Scans oder 5 min ohne Wiederfinden verworfen.<br><span class="badge b-pano" style="margin:0">360°</span> = auch im Panorama gefunden; türkise Zeilen „nur 360°“ sieht nur das Panorama (Doppelklick: Reolink dorthin).</p>
   </section>
 
   <section class="panel">
@@ -279,7 +282,8 @@ function render() {
   }
   const tb = $("objs"), tracks = state.tracks || [];
   let rows;
-  if (!tracks.length) rows = '<tr><td colspan="7" style="color:var(--dim)">keine</td></tr>';
+  const panoOnly = (state.pano_objects || []).filter(p => p.tid == null);
+  if (!tracks.length && !panoOnly.length) rows = '<tr><td colspan="7" style="color:var(--dim)">keine</td></tr>';
   else rows = tracks.map(o => {
     const left = o.drop_after - o.missed;
     const contact = o.current ? "jetzt im Bild" :
@@ -289,10 +293,14 @@ function render() {
     const img = o.thumb_v ? `<img class="thumb" src="/api/thumb/${o.tid}.jpg?v=${o.thumb_v}" alt="">` : "";
     const fol = state.follow && state.follow.tid === o.tid;
     return `<tr class="${o.status}${fol ? " following" : ""}" data-tid="${o.tid}"><td>${o.tid}</td><td class="thumbcell">${img}</td><td>${o.name}</td>
-      <td><span class="badge b-${o.status}">${o.status}</span>${fol ? `<br><span class="badge b-follow">${state.follow.status || "verfolgt"}</span>` : ""}</td>
+      <td><span class="badge b-${o.status}">${o.status}</span>${o.pano ? `<span class="badge b-pano" title="auch im 360°-Bild gefunden (P${o.pano.pid}), Peilung weicht ${o.pano.diff_deg >= 0 ? "+" : ""}${o.pano.diff_deg}° ab${o.pano.distance_m != null ? ", Abstand dort " + o.pano.distance_m.toFixed(1) + " m" : ""}">360°</span>` : ""}${fol ? `<br><span class="badge b-follow">${state.follow.status || "verfolgt"}</span>` : ""}</td>
       <td class="num">${fmt(o.distance_m, 1, " m")}</td><td class="num">${o.bearing_deg.toFixed(0)}°</td>
       <td>${contact}</td></tr>`;
-  }).join("");
+  }).join("") + panoOnly.map(p =>
+    `<tr class="panoonly" data-bearing="${p.bearing_deg != null ? p.bearing_deg : ""}" title="nur im 360°-Bild gefunden – Doppelklick: Reolink dorthin drehen">
+      <td>P${p.pid}</td><td></td><td>${p.name}</td><td><span class="badge b-panoonly">nur 360°</span></td>
+      <td class="num">${fmt(p.distance_m, 1, " m")}</td><td class="num">${p.bearing_deg != null ? p.bearing_deg.toFixed(0) + "°" : "–"}</td>
+      <td>${p.current ? "jetzt im 360°-Bild" : "gerade verschwunden"}</td></tr>`).join("");
   // nur neu aufbauen, wenn sich etwas geändert hat (sonst laden die Vorschaubilder ständig neu)
   if (rows !== tb._rows) { tb.innerHTML = rows; tb._rows = rows; }
   // Scan + Referenz
@@ -530,6 +538,16 @@ $("objs").addEventListener("click", async ev => {
   const r = await api("/api/follow", following ? { action: "stop" } : { tid });
   if (!r.ok) alert("Verfolgen: " + r.error);
 });
+// Doppelklick auf eine "nur 360°"-Zeile: Reolink dorthin drehen (gleiche Selbsterkennung wie oben)
+let lastPanoClick = { b: null, t: 0 };
+$("objs").addEventListener("click", ev => {
+  const row = ev.target.closest("tr.panoonly");
+  if (!row || row.dataset.bearing === "") return;
+  const b = row.dataset.bearing, now = Date.now();
+  if (lastPanoClick.b !== b || now - lastPanoClick.t > 450) { lastPanoClick = { b, t: now }; return; }
+  lastPanoClick = { b: null, t: 0 };
+  api("/api/goto", { bearing_deg: +b });
+});
 // Tippen (Tablet/Handy): ein-/ausblenden
 $("objs").addEventListener("click", ev => {
   const img = ev.target.closest("img.thumb");
@@ -672,8 +690,23 @@ function drawPanoOverlay(ctx, W, H) {
     ctx.strokeStyle = "#58a6ff"; ctx.lineWidth = 2; ctx.setLineDash([4, 6]);
     ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); ctx.setLineDash([]);
   }
-  // Gefundene Objekte: Peilung als Linie, Beschriftung unten
   const COLP = { aktiv: "#ffd33d", verloren: "#f0883e", inaktiv: "#6e7681" };
+  // Funde im Panorama selbst: Box; zugeordnet in der Farbe des Listenobjekts, sonst türkis
+  const stOf = {}; for (const t of state.tracks || []) stOf[t.tid] = t.status;
+  ctx.font = "bold 20px system-ui, sans-serif"; ctx.textBaseline = "bottom";
+  for (const o of state.pano_objects || []) {
+    const col = o.tid != null ? (COLP[stOf[o.tid]] || "#fff") : "#39d0ff";
+    const x = o.x[0] * W, w = o.x[1] * W, y = o.y[0] * H, h = o.y[1] * H;
+    ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.setLineDash(o.current ? [] : [6, 5]);
+    for (const sh of [0, -W]) ctx.strokeRect(x + sh, y, w, h);
+    ctx.setLineDash([]);
+    const txt = (o.tid != null ? `${o.tid}` : `P${o.pid}`) + ` ${o.name}` + (o.distance_m != null ? ` ${o.distance_m.toFixed(1)} m` : "");
+    const tw = ctx.measureText(txt).width + 8, ty = Math.max(y, 24);
+    ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(x, ty - 22, tw, 22);
+    ctx.fillStyle = col; ctx.fillText(txt, x + 4, ty - 2);
+    if (o.tid == null && o.bearing_deg != null) panoMarks.push({ x: o.x[0] + o.x[1] / 2, pid: o.pid, bearing: o.bearing_deg });
+  }
+  // Objekte der Liste (Reolink): Peilung als Linie, Beschriftung unten
   ctx.font = "bold 22px system-ui, sans-serif"; ctx.textBaseline = "bottom";
   for (const t of state.tracks || []) {
     if (t.bearing_deg == null) continue;
@@ -698,7 +731,7 @@ $("pano").addEventListener("dblclick", ev => {
   const al = panoAlign();
   if (!al) { alert("Panorama ist noch nicht zur Reolink ausgerichtet."); return; }
   const f = panoFrac(ev), wpx = $("pano").getBoundingClientRect().width;
-  const hit = panoMarks.find(m => Math.abs(m.x - f) * wpx < 10);  // Doppelklick auf ein Objekt: genau dessen Peilung
+  const hit = panoMarks.find(m => Math.abs(m.x - f) * wpx < 12);  // Doppelklick auf ein Objekt: genau dessen Peilung
   api("/api/goto", { bearing_deg: hit ? hit.bearing : panoAzToBearing(fracToPanoAz(f, al), al) });
 });
 $("pano").addEventListener("click", ev => {
@@ -712,11 +745,11 @@ function updatePanoInfo() {
   const a = state && state.pano_align, el = $("pano_align_txt");
   if (!a) { el.textContent = ""; return; }
   let t;
-  if (a.offset_deg == null) t = "Ausrichtung zur Reolink: noch keine – wird aus Bildvergleichen bestimmt (Kamera stillhalten)";
+  if (a.offset_deg == null) t = "Ausrichtung zur Reolink: noch keine – wird aus den Referenzbildern des Scans bestimmt (erst einen Scan fahren)";
   else if (a.manual) t = `Ausrichtung zur Reolink: ${a.offset_deg.toFixed(1)}° (von Hand)`;
-  else t = `Ausrichtung zur Reolink: ${a.offset_deg.toFixed(1)}° aus ${a.count} Messung${a.count === 1 ? "" : "en"}` +
-           (a.spread_deg != null ? ` (Streuung ±${a.spread_deg.toFixed(1)}°)` : "") +
-           (a.count < 6 ? " – misst weiter in anderen Richtungen" : "");
+  else t = `Ausrichtung zur Reolink: ${a.offset_deg.toFixed(1)}° aus ${a.count} von ${a.images} Referenzbildern` +
+           (a.spread_deg != null ? ` (Streuung ±${a.spread_deg.toFixed(1)}°)` : "");
+  if (a.last && a.last.ok === false && a.last.error) t += ` · ${a.last.error}`;
   if (a.busy) t += " · misst gerade …";
   el.textContent = t + " · Doppelklick: Reolink dorthin · Strg+Klick: Mitte der Reolink hier";
 }
