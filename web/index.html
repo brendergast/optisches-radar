@@ -17,10 +17,9 @@
   .panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--dim); margin:0 0 8px; }
   #pano_wrap { position:relative; margin-bottom:6px; }
   #pano { width:100%; height:auto; display:block; border-radius:4px; background:#000; }
-  #pano_labels { position:absolute; inset:0; display:flex; pointer-events:none; }
-  #pano_labels span { flex:1; border-left:1px solid rgba(255,255,255,.35); font-size:11px; color:#ffd866;
-                      padding:2px 6px; text-shadow:0 0 3px #000; }
-  #pano_labels span:first-child { border-left:none; }
+  #pano_labels { position:absolute; inset:0; pointer-events:none; }
+  #pano_labels span { position:absolute; top:2px; transform:translateX(-50%); font-size:11px; color:#ffd866;
+                      text-shadow:0 0 3px #000; }
   #cam { width:100%; height:auto; display:block; border-radius:4px; background:#000; aspect-ratio:16/9; object-fit:contain; }
   #radar { width:100%; aspect-ratio:1/1; display:block; }
   table { width:100%; border-collapse:collapse; font-variant-numeric: tabular-nums; }
@@ -89,7 +88,7 @@
   <section class="panel">
     <h2>Kontrollbild</h2>
     <div id="pano_wrap" style="display:none">
-      <canvas id="pano" width="2560" height="360" title="360°-Panorama der GMSL-Kameras"></canvas>
+      <canvas id="pano" width="2560" height="356" title="360°-Panorama der GMSL-Kameras"></canvas>
       <div id="pano_labels"></div>
     </div>
     <div style="position:relative">
@@ -610,9 +609,10 @@ async function loadPano() {
   const devs = JSON.stringify(p.tiles);
   if (devs !== panoDevs) {
     panoDevs = devs;
+    // Beschriftung über der Bildmitte der jeweiligen Kamera
     $("pano_labels").innerHTML = p.tiles.map(t => t.device
-      ? `<span title="${t.addr} = ${t.device}">${t.label}</span>`
-      : `<span style="color:#f85149" title="${t.addr}: Kamera nicht gefunden">${t.label} fehlt</span>`).join("");
+      ? `<span style="left:${(t.x * 100).toFixed(2)}%" title="${t.addr} = ${t.device}">${t.label}</span>`
+      : `<span style="left:${(t.x * 100).toFixed(2)}%;color:#f85149" title="${t.addr}: Kamera nicht gefunden">${t.label} fehlt</span>`).join("");
   }
   try {
     const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 4000);

@@ -1,0 +1,40 @@
+{
+  "model": "fisheye_k1",
+  "width": 1920,
+  "height": 1080,
+  "f": 1127.06,
+  "k1": -0.079,
+  "cx": 966.359,
+  "cy": 512.054,
+  "cameras": [
+    {
+      "addr": "30-0043",
+      "label": "K1",
+      "yaw": 0.0,
+      "pitch": -0.052,
+      "roll": -1.154
+    },
+    {
+      "addr": "32-0044",
+      "label": "K4",
+      "yaw": 97.309,
+      "pitch": -1.197,
+      "roll": 1.664
+    },
+    {
+      "addr": "32-0043",
+      "label": "K3",
+      "yaw": 191.071,
+      "pitch": -4.744,
+      "roll": -1.621
+    },
+    {
+      "addr": "31-0044",
+      "label": "K2",
+      "yaw": 271.143,
+      "pitch": 0.284,
+      "roll": -1.737
+    }
+  ],
+  "note": "Kalibriert 2026-12-17 mit scripts/gmsl_calib.py (Vollbilder 1920x1080); Fischauge r = f*(a + k1 a^3), Winkel in Grad, yaw rechtsdrehend"
+}
