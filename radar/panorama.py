@@ -4,17 +4,22 @@ Die Kameras werden über ihre feste I2C-Adresse zugeordnet, nicht über /dev/vid
 Nummern vergibt der Treiber beim Start der Reihe nach, fehlt eine Kamera, rutschen die
 übrigen nach. Eine fehlende Kamera erscheint als schwarze Kachel, der Streifen bleibt gleich.
 
-Alles in Hardware: jede Kamera liefert UYVY, nach dem Bildratenfilter (nur Verwerfen,
-kostet fast nichts) skaliert nvvidconv in den GPU-Speicher, nvcompositor setzt die vier
-Kacheln nebeneinander, nvjpegenc kodiert. Die CPU sieht nur das fertige JPEG.
+Jede Kamera hat eine eigene Pipeline (UYVY -> Bildratenfilter -> nvvidconv verkleinert in
+Hardware -> kleines BGRx-Bild); zusammengesetzt und als JPEG kodiert wird hier.
+Die Kameras werden nacheinander gestartet: gleichzeitig eingerichtet lehnt die Kamera-MCU
+die MIPI-Konfiguration manchmal ab (Kernel: "MCU Get CMD Error ... RET = 0x03"), die Kamera
+liefert dann nur eine grüne Fläche. Eine solche Kamera wird allein neu gestartet.
 Die Kameras laufen fest mit 60 Bildern/s (keine Bildratensteuerung im Treiber).
 """
 import glob
+import logging
 import os
 import threading
 import time
 
+import cv2
 import gi
+import numpy as np
 
 gi.require_version("Gst", "1.0")
 from gi.repository import Gst  # noqa: E402
@@ -29,7 +34,10 @@ DEFAULTS = {
     "tile_w": 640, "tile_h": 360,
     "fps": 10,
     "jpeg_quality": 80,
+    "stagger_s": 1.5,  # Pause zwischen zwei Kamerastarts
 }
+log = logging.getLogger(__name__)
+_start_lock = threading.Lock()  # immer nur eine Kamera auf einmal einrichten
 
 
 def find_devices():
@@ -45,25 +53,90 @@ def find_devices():
     return out
 
 
-def build_pipeline(c, devs):
-    n = len(c["cameras"])
-    W, H = c["tile_w"], c["tile_h"]
-    pads = " ".join(f"sink_{i}::xpos={i * W} sink_{i}::ypos=0 sink_{i}::width={W} sink_{i}::height={H}"
-                    for i in range(n))
-    pipe = (f"nvcompositor name=comp {pads} ! nvvidconv ! "
-            f"video/x-raw(memory:NVMM),format=I420,width={n * W},height={H} ! "
-            f"nvjpegenc quality={c['jpeg_quality']} ! "
-            "appsink name=out drop=true max-buffers=1 sync=false emit-signals=true ")
-    for addr, _ in c["cameras"]:
-        if addr in devs:
-            pipe += (f"v4l2src device={devs[addr]} io-mode=2 ! "
-                     f"video/x-raw,format=UYVY,width={c['width']},height={c['height']} ! "
-                     f"videorate drop-only=true max-rate={c['fps']} ! ")
-        else:  # Kamera fehlt: schwarze Kachel
-            pipe += (f"videotestsrc is-live=true pattern=black ! "
-                     f"video/x-raw,width={W},height={H},framerate={c['fps']}/1 ! ")
-        pipe += f"nvvidconv ! video/x-raw(memory:NVMM),format=RGBA,width={W},height={H} ! comp. "
-    return pipe
+def is_green(tile):
+    """Gleichmäßig grüne Fläche = Kamera liefert Nullen (falsch eingerichtet)."""
+    t = tile[::8, ::8, :3].reshape(-1, 3).astype(np.float32)
+    b, g, r = t.mean(0)
+    return t.std(0).max() < 6 and g > r + 40 and g > b + 40
+
+
+class _Cam:
+    """Eine Kamera mit eigener Pipeline; hält das neueste verkleinerte Bild (BGR)."""
+
+    def __init__(self, label, device, c):
+        self.label, self.device, self.c = label, device, c
+        self.frame, self.t = None, 0.0
+        self.error = None
+        self.pipeline = None
+        self.green_since = None
+        self.restarts = 0       # insgesamt
+        self.fails = 0          # hintereinander (für die Wartezeit)
+        self.started = 0.0
+
+    def start(self):
+        c = self.c
+        with _start_lock:
+            self.stop()
+            self.error = None
+            self.green_since = None
+            self.pipeline = Gst.parse_launch(
+                f"v4l2src device={self.device} io-mode=2 ! "
+                f"video/x-raw,format=UYVY,width={c['width']},height={c['height']} ! "
+                f"videorate drop-only=true max-rate={c['fps']} ! "
+                f"nvvidconv ! video/x-raw,format=BGRx,width={c['tile_w']},height={c['tile_h']} ! "
+                "appsink name=out drop=true max-buffers=1 sync=false emit-signals=true")
+            self.pipeline.get_by_name("out").connect("new-sample", self._on_sample)
+            bus = self.pipeline.get_bus()
+            bus.add_signal_watch()  # Meldungen laufen über die GLib-Schleife der Hauptkamera
+            bus.connect("message", self._on_bus)
+            self.pipeline.set_state(Gst.State.PLAYING)
+            time.sleep(c["stagger_s"])  # Kamera in Ruhe einrichten lassen, bevor die nächste startet
+            self.started = time.time()
+
+    def stop(self):
+        if self.pipeline is not None:
+            self.pipeline.set_state(Gst.State.NULL)
+            self.pipeline = None
+
+    def _on_sample(self, sink):
+        s = sink.emit("pull-sample")
+        caps = s.get_caps().get_structure(0)
+        w, h = caps.get_value("width"), caps.get_value("height")
+        buf = s.get_buffer()
+        ok, info = buf.map(Gst.MapFlags.READ)
+        if ok:
+            try:
+                stride = info.size // h
+                self.frame = np.frombuffer(info.data, np.uint8).reshape(h, stride)[:, :w * 4] \
+                    .reshape(h, w, 4)[:, :, :3].copy()
+                self.t = time.time()
+            finally:
+                buf.unmap(info)
+        return Gst.FlowReturn.OK
+
+    def _on_bus(self, bus, msg):
+        if msg.type == Gst.MessageType.ERROR:
+            self.error = msg.parse_error()[0].message
+        elif msg.type == Gst.MessageType.EOS:
+            self.error = "Stream beendet"
+        return True
+
+    def check(self, stale_s=5.0):
+        """Grund für einen Neustart oder None."""
+        now = time.time()
+        if self.error:
+            return self.error
+        last = max(self.t, self.started)
+        if now - last > stale_s:
+            return f"keine Bilder seit {now - last:.0f} s"
+        f = self.frame
+        if f is not None and is_green(f):
+            self.green_since = self.green_since or now
+            if now - self.green_since > 5:
+                return "nur grüne Fläche"
+        else:
+            self.green_since = None
+        return None
 
 
 class Panorama:
@@ -73,9 +146,9 @@ class Panorama:
         self.jpeg, self.seq, self.t = None, 0, 0.0
         self.error = None
         self.fps = 0.0
-        self._cnt = [0, time.time()]
-        self.pipeline = None
         self.devs = {}
+        self.cams = {}  # Adresse -> _Cam
+        self.restarts = 0
 
     def _present(self):
         return {a: d for a, d in find_devices().items() if a in {x[0] for x in self.cfg["cameras"]}}
@@ -87,68 +160,82 @@ class Panorama:
     def info(self):
         c = self.cfg
         return {"available": self.available, "fps": round(self.fps, 1), "error": self.error,
+                "restarts": self.restarts,
                 "tiles": [{"label": lab, "addr": a, "device": self.devs.get(a)} for a, lab in c["cameras"]],
                 "size": [len(c["cameras"]) * c["tile_w"], c["tile_h"]]}
 
-    def _on_sample(self, sink):
-        s = sink.emit("pull-sample")
-        buf = s.get_buffer()
-        data = buf.extract_dup(0, buf.get_size())
-        with self.cond:
-            self.jpeg, self.t = data, time.time()
-            self.seq += 1
-            self.cond.notify_all()
-        c = self._cnt
-        c[0] += 1
-        if time.time() - c[1] >= 2:
-            self.fps = c[0] / (time.time() - c[1])
-            c[0], c[1] = 0, time.time()
-        return Gst.FlowReturn.OK
+    def _compose(self):
+        """Setzt die neuesten Bilder zusammen (fehlend oder veraltet: schwarz) und kodiert JPEG."""
+        c = self.cfg
+        W, H = c["tile_w"], c["tile_h"]
+        canvas = np.zeros((H, W * len(c["cameras"]), 3), np.uint8)
+        now = time.time()
+        for i, (addr, _) in enumerate(c["cameras"]):
+            cam = self.cams.get(addr)
+            f = cam.frame if cam else None
+            if f is not None and now - cam.t < 2.0 and f.shape[:2] == (H, W):
+                canvas[:, i * W:(i + 1) * W] = f
+        ok, jpg = cv2.imencode(".jpg", canvas, [cv2.IMWRITE_JPEG_QUALITY, c["jpeg_quality"]])
+        if ok:
+            with self.cond:
+                self.jpeg, self.t = jpg.tobytes(), now
+                self.seq += 1
+                self.cond.notify_all()
 
-    def _on_bus(self, bus, msg):
-        if msg.type == Gst.MessageType.ERROR:
-            self.error = msg.parse_error()[0].message
-        elif msg.type == Gst.MessageType.EOS:
-            self.error = "Panorama-Stream beendet"
-        return True
+    def _set_cameras(self, devs):
+        for a in list(self.cams):
+            if a not in devs or self.cams[a].device != devs[a]:
+                self.cams.pop(a).stop()
+        self.devs = devs
+        for addr, lab in self.cfg["cameras"]:  # nacheinander (start() wartet stagger_s)
+            if addr in devs and addr not in self.cams:
+                cam = _Cam(lab, devs[addr], self.cfg)
+                self.cams[addr] = cam
+                cam.start()
 
-    def start(self):
-        self.stop()
-        self.error = None
-        self.pipeline = Gst.parse_launch(build_pipeline(self.cfg, self.devs))
-        self.pipeline.get_by_name("out").connect("new-sample", self._on_sample)
-        bus = self.pipeline.get_bus()
-        bus.add_signal_watch()  # Meldungen laufen über die GLib-Schleife der Hauptkamera
-        bus.connect("message", self._on_bus)
-        self.pipeline.set_state(Gst.State.PLAYING)
-
-    def stop(self):
-        if self.pipeline is not None:
-            self.pipeline.set_state(Gst.State.NULL)
-            self.pipeline = None
-
-    def run_forever(self, stale_s=5.0):
-        """Startet die Pipeline und startet sie neu, wenn Fehler auftreten oder keine Bilder kommen
-        (z. B. Kamera kurz ohne Strom). Ohne Kameras wird nur gelegentlich nachgesehen."""
+    def run_forever(self):
+        """Hält die Kameras am Laufen; startet einzelne Kameras neu, wenn sie ausfallen."""
+        threading.Thread(target=self._compose_loop, daemon=True).start()
         while True:
-            self.devs = self._present() if self.cfg["enabled"] else {}
-            if not self.devs:
-                self.stop()
+            devs = self._present() if self.cfg["enabled"] else {}
+            if devs != self.devs:
+                self._set_cameras(devs)
+            if not devs:
                 self.error = "GMSL-Kameras nicht gefunden"
                 time.sleep(10)
                 continue
-            self.start()
-            started = time.time()
-            while True:
-                time.sleep(1)
-                if self._present() != self.devs:  # Kamera hinzugekommen oder weggefallen
-                    break
-                last = max(self.t, started)
-                if self.error or time.time() - last > stale_s:
-                    if not self.error:
-                        self.error = f"keine Panoramabilder seit {time.time() - last:.0f} s"
-                    time.sleep(2)
-                    break
+            problems = []
+            for cam in list(self.cams.values()):
+                why = cam.check()
+                if not why and cam.fails and time.time() - cam.started > 30:
+                    cam.fails = 0  # läuft wieder stabil
+                if why:
+                    cam.restarts += 1
+                    cam.fails += 1
+                    self.restarts += 1
+                    problems.append(f"{cam.label}: {why}")
+                    log.warning("Panorama: Kamera %s: %s, starte neu (%d.)", cam.label, why, cam.restarts)
+                    cam.stop()
+                    time.sleep(min(10, cam.fails))  # bei Dauerfehlern seltener versuchen
+                    cam.start()
+            if problems:
+                self.error = "; ".join(problems) + " – neu gestartet"
+            elif all(c.fails == 0 for c in self.cams.values()):
+                self.error = None
+            time.sleep(1)
+
+    def _compose_loop(self):
+        period = 1.0 / self.cfg["fps"]
+        cnt, t0 = 0, time.time()
+        while True:
+            t = time.time()
+            if self.cams:
+                self._compose()
+                cnt += 1
+            if t - t0 >= 2:
+                self.fps = cnt / (t - t0)
+                cnt, t0 = 0, t
+            time.sleep(max(0.0, period - (time.time() - t)))
 
     def wait_jpeg(self, after_seq, timeout=2.0):
         with self.cond:
